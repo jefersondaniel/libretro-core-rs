@@ -998,13 +998,17 @@ pub trait Core: Any + Send + 'static {
     ///
     /// `packet.data` is valid only during this call. Calling `poll_receive`
     /// from here does nothing and returns `false`: the frontend reads every
-    /// packet into one buffer, so a poll would overwrite this one.
+    /// packet into one buffer, so a poll would overwrite this one. A packet
+    /// that arrives while the core is sending is delivered after the code that
+    /// sent (see [`NetpacketSession`]).
     fn netpacket_receive(&mut self, _packet: Netpacket<'_>) {}
 
     /// Called when the multiplayer session ends, which can happen during
-    /// [`NetpacketSession::poll_receive`]. The session is no longer active
-    /// from the moment the frontend stops it, even before this call: its
-    /// sends do nothing and its polls return `false`.
+    /// [`NetpacketSession::poll_receive`], or during a send and then be
+    /// delivered after the code that sent (see [`NetpacketSession`]). The
+    /// session is no longer active from the moment the frontend stops it,
+    /// even before this call: its sends do nothing and its polls return
+    /// `false`, so a blocking read ends.
     fn netpacket_stop(&mut self) {}
 
     /// Called by the frontend every frame between calls to `run`; a good
@@ -1023,7 +1027,13 @@ pub trait Core: Any + Send + 'static {
     }
 
     /// Called on the host when a player leaves or disconnects, which can
-    /// happen during [`NetpacketSession::poll_receive`].
+    /// happen during [`NetpacketSession::poll_receive`], or during a send
+    /// when the connection fails and then be delivered after the code that
+    /// sent (see [`NetpacketSession`]).
+    ///
+    /// A disconnect that a send from this method causes is delivered right
+    /// after this method returns. If this method polls, the disconnects the
+    /// poll reads enter it again before the poll returns.
     fn netpacket_disconnected(&mut self, _client_id: NetplayClientId) {}
     fn core_options_update_display(&mut self, _env: &mut Environment<'_>) -> bool {
         false
@@ -2786,6 +2796,8 @@ impl StateHolderMark {
 
 impl Drop for StateHolderMark {
     fn drop(&mut self) {
+        // Left over only when the callback unwound past its delivery.
+        netplay::drop_deferred_notifications();
         STATE_HOLDER.set(None);
     }
 }
@@ -2813,9 +2825,9 @@ fn enter_state<T>(callback_name: &'static str, f: impl FnOnce(&mut CoreState) ->
     // `writeln!` with the result ignored, not `eprintln!`: a closed stderr
     // must not panic across the frontend's `extern "C"` call.
     if let Some(holder) = STATE_HOLDER.get() {
-        let hint = if callback_name.starts_with("netpacket_") {
-            " (the frontend reaches the core from inside its own functions only during \
-             NetpacketSession::poll_receive)"
+        let hint = if callback_name == "netpacket_connected" {
+            " and rejected the player (the core answers a connect made from inside a \
+             frontend function only during NetpacketSession::poll_receive)"
         } else if holder == "retro_run" {
             " (a core that changes system AV info from run should use \
              Runtime::request_system_av_info)"
@@ -2838,7 +2850,39 @@ fn enter_state<T>(callback_name: &'static str, f: impl FnOnce(&mut CoreState) ->
         poisoned.into_inner()
     });
     let _holder = StateHolderMark::enter(callback_name);
-    Some(f(&mut guard))
+    let content_session = guard.content_session;
+    let result = f(&mut guard);
+    deliver_deferred_netpacket_notifications(&mut guard, content_session);
+    Some(result)
+}
+
+/// Delivers the netpacket notifications the frontend made while the callback
+/// that holds the state was running, with the lock and the holder mark still
+/// held, so they reach the core before the frontend's next callback.
+///
+/// When that callback ended the content session (an unload or a deinit) or
+/// left no core, the notifications are dropped: they belong to a session
+/// that has ended, and no core is built to receive them.
+fn deliver_deferred_netpacket_notifications(state: &mut CoreState, content_session: u64) {
+    if !netplay::has_deferred_notifications() {
+        return;
+    }
+    let holder = STATE_HOLDER.get();
+    while let Some(deferred) = netplay::take_deferred_notification() {
+        if state.content_session != content_session || state.core.is_none() {
+            netplay::drop_deferred_notifications();
+            break;
+        }
+        let notification = deferred.as_notification();
+        let callback_name = notification.callback_name();
+        // Diagnostics name the callback being delivered, not the one that
+        // caused it.
+        STATE_HOLDER.set(Some(callback_name));
+        catch_state_callback(state, callback_name, (), |state| {
+            state.with_core(|core, _| notification.dispatch(core));
+        });
+    }
+    STATE_HOLDER.set(holder);
 }
 
 fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
@@ -3268,13 +3312,20 @@ pub(crate) unsafe extern "C" fn netpacket_disconnected_trampoline(client_id: u16
 }
 
 /// Delivers a notification from the frontend: straight to the core when it
-/// is waiting in `NetpacketSession::poll_receive` on this thread, otherwise
-/// through the locked state.
+/// is waiting in `NetpacketSession::poll_receive` on this thread, later when
+/// this thread is running another core callback, otherwise through the
+/// locked state.
 fn deliver_netpacket_notification(notification: NetpacketNotification<'_>) {
     let callback_name = notification.callback_name();
     if netplay::dispatch_during_poll(callback_name, (), |core| notification.dispatch(core))
         .is_some()
     {
+        return;
+    }
+    if thread_holds_wrapper_state() {
+        // The frontend called back from inside a function the core called,
+        // such as a send: the core is busy. Deliver it once it can take it.
+        netplay::defer_notification(notification);
         return;
     }
     with_state(callback_name, (), |state| {

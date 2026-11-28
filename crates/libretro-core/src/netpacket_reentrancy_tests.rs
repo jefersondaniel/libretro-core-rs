@@ -6,11 +6,12 @@
 //! may report a failed connection with a disconnect before it returns.
 
 use crate::tests::{
-    clear_global_test_core, install_global_test_core, retro_run_or_abort_on_deadlock,
-    serial_test_guard,
+    AV_CHANGE_FACTORY_BUILDS, clear_global_test_core, counting_av_change_factory,
+    install_global_test_core, retro_run_or_abort_on_deadlock, serial_test_guard, with_test_state,
 };
 use crate::*;
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
 /// What the scripted frontend and the core saw, in the order it happened.
@@ -27,6 +28,10 @@ enum Trace {
     PollReturned(bool),
     /// What the frontend got back from `connected`.
     ConnectedAnswer(u16, bool),
+    /// The callback the wrapper names as running, seen from the core.
+    Holder(Option<&'static str>),
+    /// The test thread saw `retro_run` return.
+    RetroRunReturned,
 }
 
 /// A callback the scripted frontend makes into the core.
@@ -136,6 +141,10 @@ struct ScriptedCore {
     receive: fn(&mut ScriptedCore, Netpacket<'_>),
     /// The answer to `connected`, after it is traced.
     connected: fn(NetplayClientId) -> bool,
+    /// Runs after a disconnect is traced.
+    disconnected: fn(&mut ScriptedCore, NetplayClientId),
+    unload_game: fn(&mut ScriptedCore),
+    deinit: fn(&mut ScriptedCore),
 }
 
 impl Default for ScriptedCore {
@@ -145,6 +154,9 @@ impl Default for ScriptedCore {
             run: |_| {},
             receive: |_, _| {},
             connected: |_| true,
+            disconnected: |_, _| {},
+            unload_game: |_| {},
+            deinit: |_| {},
         }
     }
 }
@@ -205,6 +217,15 @@ impl Core for ScriptedCore {
 
     fn netpacket_disconnected(&mut self, client_id: NetplayClientId) {
         trace(Trace::CoreDisconnected(client_id.as_raw()));
+        (self.disconnected)(self, client_id);
+    }
+
+    fn unload_game(&mut self) {
+        (self.unload_game)(self);
+    }
+
+    fn deinit(&mut self) {
+        (self.deinit)(self);
     }
 }
 
@@ -296,10 +317,16 @@ fn a_stop_during_a_send_invalidates_the_session_at_once() {
 
     retro_run_or_abort_on_deadlock();
 
-    let trace = take_trace();
-    assert!(
-        !trace.contains(&Trace::FrontendSent(b"second".to_vec())),
-        "{trace:?}"
+    // The second send never reaches the frontend; the stop is delivered once
+    // run returns.
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendSent(b"first".to_vec()),
+            Trace::RunEnded,
+            Trace::CoreStopped,
+        ]
     );
     assert!(!last_session().is_active());
 
@@ -499,6 +526,251 @@ fn connected_during_a_poll_gets_the_core_answer_and_outside_a_poll_is_rejected()
             Trace::RunEnded,
         ]
     );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_disconnect_caused_by_a_send_in_a_polled_receive_arrives_before_the_next_packet() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+        };
+        core.receive = |core, packet| {
+            if packet.data == b"first" {
+                core.send(b"reply");
+            }
+        };
+    });
+    script_polls([vec![
+        FrontendCall::Receive(1, b"first"),
+        FrontendCall::Receive(1, b"second"),
+    ]]);
+    script_sends([vec![FrontendCall::Disconnected(2)]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreReceived(1, b"first".to_vec()),
+            Trace::FrontendSent(b"reply".to_vec()),
+            Trace::CoreDisconnected(2),
+            Trace::CoreReceived(1, b"second".to_vec()),
+            Trace::PollReturned(true),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn notifications_during_a_send_in_run_are_delivered_before_retro_run_returns() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| core.send(b"frame");
+        core.disconnected = |_, _| trace(Trace::Holder(crate::STATE_HOLDER.get()));
+    });
+    script_sends([vec![
+        FrontendCall::Receive(1, b"copied"),
+        FrontendCall::Disconnected(1),
+    ]]);
+
+    retro_run_or_abort_on_deadlock();
+    trace(Trace::RetroRunReturned);
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendSent(b"frame".to_vec()),
+            Trace::RunEnded,
+            // A deferred packet keeps its own copy of the bytes.
+            Trace::CoreReceived(1, b"copied".to_vec()),
+            Trace::CoreDisconnected(1),
+            Trace::Holder(Some("netpacket_disconnected")),
+            Trace::RetroRunReturned,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_disconnect_during_a_send_in_a_receive_between_frames_follows_that_receive() {
+    let _guard = serial_test_guard();
+    install(|core| core.receive = |core, _| core.send(b"reply"));
+    script_sends([vec![FrontendCall::Disconnected(3)]]);
+
+    make_calls(vec![FrontendCall::Receive(3, b"between frames")]);
+    trace(Trace::RetroRunReturned);
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::CoreReceived(3, b"between frames".to_vec()),
+            Trace::FrontendSent(b"reply".to_vec()),
+            Trace::CoreDisconnected(3),
+            Trace::RetroRunReturned,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_deferred_disconnect_is_delivered_at_poll_entry_before_the_polled_packets() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.send(b"frame");
+            core.poll();
+        }
+    });
+    script_sends([vec![FrontendCall::Disconnected(1)]]);
+    script_polls([vec![FrontendCall::Receive(2, b"polled")]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendSent(b"frame".to_vec()),
+            Trace::CoreDisconnected(1),
+            Trace::FrontendPolled,
+            Trace::CoreReceived(2, b"polled".to_vec()),
+            Trace::PollReturned(true),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_poll_after_a_stop_during_a_send_calls_nothing_and_the_stop_comes_after_run() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.send(b"frame");
+            core.poll();
+        }
+    });
+    script_sends([vec![FrontendCall::Stop]]);
+    script_polls([vec![FrontendCall::Receive(2, b"never")]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendSent(b"frame".to_vec()),
+            Trace::PollReturned(false),
+            Trace::RunEnded,
+            Trace::CoreStopped,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_stop_caused_while_delivering_at_poll_entry_ends_the_poll_before_the_frontend_is_called() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.send(b"frame");
+            core.poll();
+        };
+        core.disconnected = |core, _| core.send(b"goodbye");
+    });
+    script_sends([
+        vec![FrontendCall::Disconnected(1)],
+        vec![FrontendCall::Stop],
+    ]);
+    script_polls([vec![FrontendCall::Receive(2, b"never")]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendSent(b"frame".to_vec()),
+            Trace::CoreDisconnected(1),
+            Trace::FrontendSent(b"goodbye".to_vec()),
+            Trace::CoreStopped,
+            Trace::PollReturned(false),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn notifications_queued_when_the_content_session_ends_are_dropped() {
+    let _guard = serial_test_guard();
+    __private::set_factory(counting_av_change_factory);
+    install(|core| {
+        core.unload_game = |core| core.send(b"unloading");
+        core.deinit = |core| core.send(b"deinitialising");
+    });
+    script_sends([
+        vec![FrontendCall::Disconnected(1)],
+        vec![FrontendCall::Disconnected(2)],
+    ]);
+    let builds_before = AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst);
+
+    __private::retro_unload_game();
+    // Nothing is left for a later callback to deliver.
+    with_test_state(|_| {});
+    __private::retro_deinit();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::FrontendSent(b"unloading".to_vec()),
+            Trace::FrontendSent(b"deinitialising".to_vec()),
+        ]
+    );
+    assert_eq!(
+        AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst),
+        builds_before
+    );
+    with_test_state(|state| assert!(state.core.is_none()));
+
+    clear_global_test_core();
+}
+
+#[test]
+fn notifications_left_by_a_callback_that_unwinds_are_dropped() {
+    let _guard = serial_test_guard();
+    install(|_| {});
+    script_sends([vec![FrontendCall::Disconnected(1)]]);
+
+    let session = last_session();
+    let unwound = std::panic::catch_unwind(|| {
+        with_test_state(|_| {
+            session.send(NetpacketTarget::Broadcast, NetpacketFlags::reliable(), b"x");
+            panic!("intentional panic while a notification is deferred");
+        })
+    });
+    assert!(unwound.is_err());
+    crate::STATE
+        .get()
+        .expect("the state was initialised above")
+        .clear_poison();
+    // The next callback on this thread delivers nothing left over.
+    with_test_state(|_| {});
+
+    assert_eq!(take_trace(), vec![Trace::FrontendSent(b"x".to_vec())]);
 
     clear_global_test_core();
 }

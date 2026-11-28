@@ -5,7 +5,8 @@
 //! is scoped through `NetpacketSession`.
 
 use crate::{Core, raw};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -51,6 +52,14 @@ thread_local! {
 
     /// How many `Core::netpacket_receive` calls are running on this thread.
     static RECEIVE_DEPTH: Cell<u32> = const { Cell::new(0) };
+
+    /// Notifications the frontend made on this thread while a core callback
+    /// held the state and no poll was waiting, oldest first. They are
+    /// delivered when the core can take them: at the next `poll_receive`,
+    /// after the directly dispatched callback that caused them, or when the
+    /// callback that holds the state returns.
+    static DEFERRED_NOTIFICATIONS: RefCell<VecDeque<DeferredNotification>> =
+        const { RefCell::new(VecDeque::new()) };
 }
 
 /// Puts back the poll target a callback or a poll replaced, also on unwind.
@@ -109,6 +118,85 @@ impl NetpacketNotification<'_> {
     }
 }
 
+/// A notification kept for later delivery, with its own copy of the packet:
+/// the frontend's buffer is valid only during its callback.
+pub(crate) enum DeferredNotification {
+    Receive {
+        client_id: NetplayClientId,
+        data: Vec<u8>,
+    },
+    Stop,
+    Disconnected(NetplayClientId),
+}
+
+impl DeferredNotification {
+    pub(crate) fn as_notification(&self) -> NetpacketNotification<'_> {
+        match self {
+            Self::Receive { client_id, data } => NetpacketNotification::Receive(Netpacket {
+                client_id: *client_id,
+                data,
+            }),
+            Self::Stop => NetpacketNotification::Stop,
+            Self::Disconnected(client_id) => NetpacketNotification::Disconnected(*client_id),
+        }
+    }
+}
+
+/// Keeps `notification` for later delivery on this thread.
+pub(crate) fn defer_notification(notification: NetpacketNotification<'_>) {
+    let deferred = match notification {
+        NetpacketNotification::Receive(packet) => DeferredNotification::Receive {
+            client_id: packet.client_id,
+            data: packet.data.to_vec(),
+        },
+        NetpacketNotification::Stop => DeferredNotification::Stop,
+        NetpacketNotification::Disconnected(client_id) => {
+            DeferredNotification::Disconnected(client_id)
+        }
+    };
+    DEFERRED_NOTIFICATIONS.with_borrow_mut(|queue| queue.push_back(deferred));
+}
+
+/// The fast check `enter_state` makes after every callback.
+pub(crate) fn has_deferred_notifications() -> bool {
+    DEFERRED_NOTIFICATIONS
+        .try_with(|queue| !queue.borrow().is_empty())
+        .unwrap_or(false)
+}
+
+/// Takes the oldest deferred notification. The queue is not borrowed while
+/// the caller delivers it, so the delivery may defer more.
+pub(crate) fn take_deferred_notification() -> Option<DeferredNotification> {
+    DEFERRED_NOTIFICATIONS.with_borrow_mut(VecDeque::pop_front)
+}
+
+/// Drops the deferred notifications nobody can receive any more.
+pub(crate) fn drop_deferred_notifications() {
+    // try_with: this also runs from a drop guard, which must not panic when
+    // the thread is being torn down.
+    let _ = DEFERRED_NOTIFICATIONS.try_with(|queue| queue.borrow_mut().clear());
+}
+
+/// Delivers the deferred notifications to `core` in order, including those
+/// the deliveries themselves cause. A panic is contained and written to
+/// stderr.
+fn deliver_deferred_notifications(core: &mut dyn Core) {
+    while let Some(deferred) = take_deferred_notification() {
+        let notification = deferred.as_notification();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| notification.dispatch(&mut *core))) {
+            write_contained_panic(notification.callback_name(), &*payload);
+        }
+    }
+}
+
+fn write_contained_panic(callback_name: &str, payload: &(dyn std::any::Any + Send)) {
+    let _ = writeln!(
+        std::io::stderr(),
+        "libretro wrapper: panic escaped core {callback_name} callback: {}",
+        crate::panic_payload_message(payload)
+    );
+}
+
 /// Runs `f` on the core that is waiting in `NetpacketSession::poll_receive`
 /// on this thread, or returns `None` without running it when no poll is in
 /// progress here.
@@ -116,7 +204,9 @@ impl NetpacketNotification<'_> {
 /// The state stays locked by the callback that polled, so the core is reached
 /// without locking and the packet without a copy. A panic is contained and
 /// answered with `fallback`; it is written to stderr because the frontend log
-/// callback lives in the locked state.
+/// callback lives in the locked state. Notifications deferred while `f` ran,
+/// for example a disconnect the frontend reported during a send from `f`,
+/// are delivered right after it, before the frontend's next callback.
 pub(crate) fn dispatch_during_poll<T>(
     callback_name: &'static str,
     fallback: T,
@@ -131,17 +221,17 @@ pub(crate) fn dispatch_during_poll<T>(
     // reborrow and put back only after the core call, so a callback the core
     // causes from inside `f` finds no target and never forms a second `&mut`.
     let core = unsafe { &mut *target };
-    match catch_unwind(AssertUnwindSafe(|| f(&mut *core))) {
-        Ok(value) => Some(value),
+    let value = match catch_unwind(AssertUnwindSafe(|| f(&mut *core))) {
+        Ok(value) => value,
         Err(payload) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "libretro wrapper: panic escaped core {callback_name} callback: {}",
-                crate::panic_payload_message(&*payload)
-            );
-            Some(fallback)
+            write_contained_panic(callback_name, &*payload);
+            fallback
         }
-    }
+    };
+    // Still with the target taken: what this callback caused reaches the
+    // core before anything the frontend delivers next.
+    deliver_deferred_notifications(core);
+    Some(value)
 }
 
 /// A multiplayer session the frontend started with `Core::netpacket_start`.
@@ -157,6 +247,28 @@ pub(crate) fn dispatch_during_poll<T>(
 ///
 /// libretro allows these calls only on the frontend's thread, from
 /// `Core::run` or from one of the `Core::netpacket_*` callbacks.
+///
+/// # When the netpacket callbacks arrive
+///
+/// The frontend calls the `Core::netpacket_*` methods between frames, and
+/// also from inside the session's own functions:
+///
+/// - During [`poll_receive`](Self::poll_receive), packets, disconnects,
+///   connects and a stop reach the core directly, before `poll_receive`
+///   returns.
+/// - During [`send`](Self::send) or [`flush`](Self::flush), a frontend may
+///   report a failed connection or a stop. The core is busy in the code that
+///   sent, so a packet, disconnect or stop arriving then is kept (a packet
+///   with its own copy of the bytes) and delivered in order as soon as the
+///   core can take it: right after the callback that sent returns, or at the
+///   start of the next `poll_receive` if that comes first. A connect arriving
+///   then cannot wait for an answer and the player is rejected. A stop makes
+///   the session inactive at once, even before it is delivered, so a later
+///   `poll_receive` returns `false` and the stop arrives when the callback
+///   returns.
+///
+/// Notifications still waiting when the content is unloaded or the core is
+/// deinitialised are dropped with the session they belong to.
 #[derive(Clone, Copy, Debug)]
 pub struct NetpacketSession {
     client_id: NetplayClientId,
@@ -209,6 +321,13 @@ impl NetpacketSession {
 
     /// Sends `data` to `target`, or does nothing when the session is no longer
     /// active.
+    ///
+    /// The frontend may call the core back before this returns, for example
+    /// with `Core::netpacket_disconnected` when the connection fails. Such a
+    /// notification never interrupts the code that called `send`: it is
+    /// delivered at the next [`poll_receive`](Self::poll_receive), or once the
+    /// core callback that is running returns, whichever comes first (see
+    /// [When the netpacket callbacks arrive](Self#when-the-netpacket-callbacks-arrive)).
     pub fn send(self, target: NetpacketTarget, flags: NetpacketFlags, data: &[u8]) {
         let Some(send) = self.send else {
             return;
@@ -245,13 +364,16 @@ impl NetpacketSession {
     /// the order the frontend makes them. A callback that calls `poll_receive`
     /// itself can therefore be entered again before it returns.
     ///
+    /// Notifications that arrived earlier, during a [`send`](Self::send), are
+    /// delivered to `core` first, before the frontend is polled.
+    ///
     /// Returns `true` when the frontend was polled, and `false` without
     /// calling the frontend when:
     ///
     /// - the frontend gave no `poll_receive` function
     ///   ([`can_poll_receive`](Self::can_poll_receive));
     /// - the session is no longer active, for example because a stop arrived
-    ///   during an earlier poll ([`is_active`](Self::is_active));
+    ///   during an earlier poll or send ([`is_active`](Self::is_active));
     /// - it is called from a thread that is not running a core callback, which
     ///   libretro does not allow;
     /// - it is called from inside `Core::netpacket_receive`: the frontend
@@ -287,6 +409,11 @@ impl NetpacketSession {
                  Core::netpacket_receive; skipped the poll, which would let the frontend \
                  overwrite the packet being received"
             );
+            return false;
+        }
+        deliver_deferred_notifications(core);
+        if !self.is_active() {
+            // One of them was a stop.
             return false;
         }
         let target: *mut dyn Core = core;
