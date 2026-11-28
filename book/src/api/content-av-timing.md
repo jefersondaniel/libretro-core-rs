@@ -174,7 +174,8 @@ once in `Core::system_av_info_response`, after those callbacks and before
 If `run` requests more than once, the last request wins. A request made outside
 `run` (in `load_game`, a context hook, or `system_av_info_response` itself) is
 sent at the end of the next `retro_run`, so one frame sends at most one
-request. `unload_game` drops a request that was not sent yet.
+request. A request is dropped without a response when `run` panics, when the
+`load_game` that made it fails, and on `unload_game`.
 
 `Environment::set_system_av_info` still sends the command immediately, but do
 not call it from `run`: the frontend's callbacks would arrive while `run`

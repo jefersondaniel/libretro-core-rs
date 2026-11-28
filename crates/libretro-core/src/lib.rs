@@ -1809,8 +1809,11 @@ impl<'a> Runtime<'a> {
     ///
     /// If `run` requests several times, the last request wins. A request made
     /// outside `run` (in `load_game`, a context hook, or
-    /// `system_av_info_response`) is sent at the end of the next `retro_run`;
-    /// `unload_game` and `deinit` drop a request that was not sent yet.
+    /// `system_av_info_response`) is sent at the end of the next `retro_run`.
+    /// A request is dropped, unsent and unanswered, when `run` panics, when
+    /// the `load_game` that made it fails, and on `unload_game` and `deinit`.
+    /// If the frontend unloads the content or deinitialises the core while it
+    /// applies the request, no response is delivered.
     ///
     /// Use `set_geometry` instead when only the visible size changes within
     /// the current `max_width` and `max_height`.
@@ -2049,6 +2052,7 @@ pub mod __private {
                     core.deinit();
                 }
             });
+            state.end_content_session();
             state.reset_frontend_state();
             state.core = None;
         });
@@ -2132,12 +2136,18 @@ pub mod __private {
 
     pub fn retro_run() {
         let system_av_info_request = with_state("retro_run", None, |state| {
-            catch_state_callback(state, "retro_run", (), |state| {
+            let completed = catch_state_callback(state, "retro_run", false, |state| {
                 state.with_core(|core, state| {
                     let mut runtime = Runtime { state };
                     core.run(&mut runtime);
                 });
+                true
             });
+            if !completed {
+                // A run that panicked may have left its request half-made.
+                state.requested_system_av_info = None;
+                return None;
+            }
             // The core is back in its slot here. Take the request so the
             // environment call below happens with the state unlocked.
             state.take_system_av_info_request()
@@ -2210,12 +2220,17 @@ pub mod __private {
         with_state("retro_load_game", false, |state| {
             // SAFETY: `game` follows the libretro ABI for the duration of the call.
             let game = unsafe { GameInfo::from_raw(game) };
-            catch_state_callback(state, "retro_load_game", false, |state| {
+            let loaded = catch_state_callback(state, "retro_load_game", false, |state| {
                 state.with_core(|core, state| {
                     let mut runtime = Runtime { state };
                     core.load_game(game, &mut runtime)
                 })
-            })
+            });
+            if !loaded {
+                // A request from content that did not load must not reach the next one.
+                state.requested_system_av_info = None;
+            }
+            loaded
         })
     }
 
@@ -2234,12 +2249,17 @@ pub mod __private {
                     .filter_map(|entry| unsafe { GameInfo::from_raw(entry) })
                     .collect::<Vec<_>>()
             };
-            catch_state_callback(state, "retro_load_game_special", false, |state| {
+            let loaded = catch_state_callback(state, "retro_load_game_special", false, |state| {
                 state.with_core(|core, state| {
                     let mut runtime = Runtime { state };
                     core.load_game_special(SubsystemId::new(game_type), &games, &mut runtime)
                 })
-            })
+            });
+            if !loaded {
+                // A request from content that did not load must not reach the next one.
+                state.requested_system_av_info = None;
+            }
+            loaded
         })
     }
 
@@ -2248,7 +2268,7 @@ pub mod __private {
             catch_state_callback(state, "retro_unload_game", (), |state| {
                 state.with_core(|core, _| core.unload_game());
             });
-            state.requested_system_av_info = None;
+            state.end_content_session();
         });
     }
 
@@ -2515,6 +2535,9 @@ struct CoreState {
     creating_glow_context_allowed: bool,
     hw_render_context_negotiation: Option<raw::retro_hw_render_context_negotiation_interface>,
     requested_system_av_info: Option<SystemAvInfo>,
+    /// Counts `retro_unload_game` and `retro_deinit` calls, so an answer to
+    /// a request is delivered only to the content session that made it.
+    content_session: u64,
 }
 
 /// A system AV info change taken out of the locked state, ready to be sent
@@ -2522,6 +2545,7 @@ struct CoreState {
 struct SystemAvInfoRequest {
     environment: raw::retro_environment_t,
     info: SystemAvInfo,
+    content_session: u64,
 }
 
 impl SystemAvInfoRequest {
@@ -2550,7 +2574,9 @@ impl SystemAvInfoRequest {
 /// Callbacks the frontend makes during the environment call lock the state
 /// themselves and reach the restored core. A request they make stays in the
 /// state for the end of the next `retro_run`, so one `retro_run` sends at
-/// most one request.
+/// most one request. If the frontend unloaded the content or deinitialised
+/// the core during the call, the answer is dropped: it belongs to a session
+/// that has ended, and no core is built to receive it.
 fn send_system_av_info_request(request: SystemAvInfoRequest) {
     let accepted = request.send();
     let response = SystemAvInfoResponse {
@@ -2558,6 +2584,9 @@ fn send_system_av_info_request(request: SystemAvInfoRequest) {
         accepted,
     };
     with_state("system_av_info_response", (), |state| {
+        if state.content_session != request.content_session || state.core.is_none() {
+            return;
+        }
         catch_state_callback(state, "system_av_info_response", (), |state| {
             state.with_core(|core, state| {
                 let mut runtime = Runtime { state };
@@ -2605,7 +2634,15 @@ impl CoreState {
             .map(|info| SystemAvInfoRequest {
                 environment: self.callbacks.environment,
                 info,
+                content_session: self.content_session,
             })
+    }
+
+    /// Ends the current content session: an unsent request is dropped, and
+    /// an answer still on its way is not delivered.
+    fn end_content_session(&mut self) {
+        self.requested_system_av_info = None;
+        self.content_session = self.content_session.wrapping_add(1);
     }
 }
 
@@ -9266,15 +9303,54 @@ mod tests {
         clear_global_test_core();
     }
 
+    /// What the mock frontend does inside `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`
+    /// besides querying the AV info.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum FrontendAvChange {
+        /// Destroys and resets the hardware context inside the call, as
+        /// RetroArch does when it reinitialises video.
+        #[default]
+        ReinitialiseContextInside,
+        /// Resizes in place and keeps the context.
+        KeepContext,
+        /// Keeps the context during the call and reinitialises it before the
+        /// next frame; the test plays that part with
+        /// `reinitialise_context_between_frames`.
+        ReinitialiseContextNextFrame,
+        /// Reinitialises inside the call, then unloads the content.
+        ReinitialiseThenUnloadGame,
+        /// Reinitialises inside the call, then deinitialises the core.
+        ReinitialiseThenDeinit,
+    }
+
     /// A frontend that applies `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`
-    /// synchronously, as RetroArch does: inside the environment call it
-    /// destroys and resets the hardware context, then queries the AV info.
+    /// synchronously, inside the environment call, in the way `change` says.
     #[derive(Default)]
     struct SynchronousAvFrontend {
         hw_render: Option<RawHwRenderCallback>,
         accepts_system_av_info: bool,
+        change: FrontendAvChange,
         system_av_info_calls: Vec<SystemAvInfo>,
         av_info_read_during_change: Vec<SystemAvInfo>,
+    }
+
+    fn reinitialise_context(hw_render: RawHwRenderCallback) {
+        unsafe {
+            hw_render
+                .context_destroy
+                .expect("context_destroy should be registered")();
+            hw_render
+                .context_reset
+                .expect("context_reset should be registered")();
+        }
+    }
+
+    /// Plays a frontend that reinitialises the context between two frames.
+    fn reinitialise_context_between_frames() {
+        let hw_render = synchronous_av_frontend()
+            .hw_render
+            .expect("the test negotiates hardware rendering first");
+        reinitialise_context(hw_render);
     }
 
     static SYNCHRONOUS_AV_FRONTEND: OnceLock<Mutex<SynchronousAvFrontend>> = OnceLock::new();
@@ -9297,7 +9373,7 @@ mod tests {
                 let info =
                     SystemAvInfo::from_raw(unsafe { *data.cast::<raw::retro_system_av_info>() });
                 // Release the mock's own lock before calling back into the core.
-                let (hw_render, accepts) = {
+                let (hw_render, accepts, change) = {
                     let mut frontend = synchronous_av_frontend();
                     frontend.system_av_info_calls.push(info);
                     (
@@ -9305,21 +9381,25 @@ mod tests {
                             .hw_render
                             .expect("the test negotiates hardware rendering first"),
                         frontend.accepts_system_av_info,
+                        frontend.change,
                     )
                 };
-                unsafe {
-                    hw_render
-                        .context_destroy
-                        .expect("context_destroy should be registered")();
-                    hw_render
-                        .context_reset
-                        .expect("context_reset should be registered")();
+                if !matches!(
+                    change,
+                    FrontendAvChange::KeepContext | FrontendAvChange::ReinitialiseContextNextFrame
+                ) {
+                    reinitialise_context(hw_render);
                 }
                 let mut read_back = raw::retro_system_av_info::default();
                 __private::retro_get_system_av_info(&mut read_back);
                 synchronous_av_frontend()
                     .av_info_read_during_change
                     .push(SystemAvInfo::from_raw(read_back));
+                match change {
+                    FrontendAvChange::ReinitialiseThenUnloadGame => __private::retro_unload_game(),
+                    FrontendAvChange::ReinitialiseThenDeinit => __private::retro_deinit(),
+                    _ => {}
+                }
                 accepts
             }
             _ => false,
@@ -9345,6 +9425,17 @@ mod tests {
         requests_in_run: Vec<SystemAvInfo>,
         request_in_context_reset: Option<SystemAvInfo>,
         sends_synchronously: bool,
+        panics_in_run_after_requests: bool,
+        request_in_load_game: Option<SystemAvInfo>,
+        load_game_outcome: LoadGameOutcome,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum LoadGameOutcome {
+        #[default]
+        Loaded,
+        Rejected,
+        Panics,
     }
 
     const AV_CHANGE_CORE_INSTANCE: usize = 7;
@@ -9358,6 +9449,20 @@ mod tests {
                 requests_in_run: Vec::new(),
                 request_in_context_reset: None,
                 sends_synchronously: false,
+                panics_in_run_after_requests: false,
+                request_in_load_game: None,
+                load_game_outcome: LoadGameOutcome::Loaded,
+            }
+        }
+
+        fn load(&mut self, runtime: &mut Runtime<'_>) -> bool {
+            if let Some(info) = self.request_in_load_game {
+                runtime.request_system_av_info(info);
+            }
+            match self.load_game_outcome {
+                LoadGameOutcome::Loaded => true,
+                LoadGameOutcome::Rejected => false,
+                LoadGameOutcome::Panics => panic!("intentional load game panic"),
             }
         }
 
@@ -9390,6 +9495,22 @@ mod tests {
                     runtime.request_system_av_info(info);
                 }
             }
+            if self.panics_in_run_after_requests {
+                panic!("intentional run panic after a request");
+            }
+        }
+
+        fn load_game(&mut self, _game: Option<GameInfo<'_>>, runtime: &mut Runtime<'_>) -> bool {
+            self.load(runtime)
+        }
+
+        fn load_game_special(
+            &mut self,
+            _subsystem: SubsystemId,
+            _games: &[GameInfo<'_>],
+            runtime: &mut Runtime<'_>,
+        ) -> bool {
+            self.load(runtime)
         }
 
         fn hw_context_reset(&mut self, runtime: &mut Runtime<'_>) {
@@ -9659,6 +9780,152 @@ mod tests {
             vec![SystemAvInfo::default()]
         );
         drop(frontend);
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn panicking_run_drops_its_request() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+            core.panics_in_run_after_requests = true;
+        });
+
+        retro_run_or_abort_on_deadlock();
+        assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+        with_test_state(|state| assert!(state.requested_system_av_info.is_none()));
+
+        with_test_state(|state| {
+            let core = state.core.as_mut().expect("the core survives the panic");
+            let core = (&mut **core as &mut dyn Any)
+                .downcast_mut::<AvChangeCore>()
+                .expect("the installed core is an AvChangeCore");
+            core.panics_in_run_after_requests = false;
+        });
+        retro_run_or_abort_on_deadlock();
+
+        assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![AvChangeEvent::Run, AvChangeEvent::Run]
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn failed_load_drops_its_request() {
+        let _guard = serial_test_guard();
+        for outcome in [LoadGameOutcome::Rejected, LoadGameOutcome::Panics] {
+            for special in [false, true] {
+                let _events = install_av_change_core(true, |core| {
+                    core.request_in_load_game = Some(larger_av_info());
+                    core.load_game_outcome = outcome;
+                });
+
+                let loaded = if special {
+                    __private::retro_load_game_special(0, ptr::null(), 0)
+                } else {
+                    __private::retro_load_game(ptr::null())
+                };
+
+                assert!(!loaded, "{outcome:?}, special: {special}");
+                with_test_state(|state| {
+                    assert!(
+                        state.requested_system_av_info.is_none(),
+                        "{outcome:?}, special: {special}"
+                    );
+                });
+                retro_run_or_abort_on_deadlock();
+                assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+
+                clear_global_test_core();
+            }
+        }
+    }
+
+    #[test]
+    fn successful_load_keeps_its_request_for_the_first_run() {
+        let _guard = serial_test_guard();
+        let _events = install_av_change_core(true, |core| {
+            core.request_in_load_game = Some(larger_av_info());
+        });
+
+        assert!(__private::retro_load_game(ptr::null()));
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info()]
+        );
+
+        clear_global_test_core();
+    }
+
+    static AV_CHANGE_FACTORY_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counting_av_change_factory() -> CoreBundle {
+        AV_CHANGE_FACTORY_BUILDS.fetch_add(1, Ordering::SeqCst);
+        create_core(AvChangeCore::new(Arc::new(Mutex::new(Vec::new()))))
+    }
+
+    #[test]
+    fn deinit_during_the_frontend_call_drops_the_response_without_building_a_core() {
+        let _guard = serial_test_guard();
+        __private::set_factory(counting_av_change_factory);
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+        synchronous_av_frontend().change = FrontendAvChange::ReinitialiseThenDeinit;
+        let builds_before = AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst);
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst),
+            builds_before
+        );
+        let delivered = take_av_change_events(&events);
+        assert!(
+            !delivered
+                .iter()
+                .any(|event| matches!(event, AvChangeEvent::Response(_))),
+            "{delivered:?}"
+        );
+        with_test_state(|state| assert!(state.core.is_none()));
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn unload_during_the_frontend_call_drops_the_response() {
+        let _guard = serial_test_guard();
+        __private::set_factory(counting_av_change_factory);
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+        synchronous_av_frontend().change = FrontendAvChange::ReinitialiseThenUnloadGame;
+        let builds_before = AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst);
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst),
+            builds_before
+        );
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::Run,
+                AvChangeEvent::ContextDestroy,
+                AvChangeEvent::ContextReset {
+                    creating_glow_context_allowed: true,
+                },
+                AvChangeEvent::AvInfo,
+            ]
+        );
+        with_test_state(|state| assert!(state.core.is_some()));
 
         clear_global_test_core();
     }
