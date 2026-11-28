@@ -902,7 +902,8 @@ pub fn create_core<C: Core>(mut core: C) -> CoreBundle {
 ///
 /// Required methods describe metadata, AV timing, and per-frame execution.
 /// Optional methods cover setup, content loading, savestates, disk control,
-/// hardware-render lifecycle, netpacket callbacks, and other libretro surfaces.
+/// hardware-render lifecycle, AV info change responses, netpacket callbacks,
+/// and other libretro surfaces.
 /// Export an implementation with `export_core!`.
 pub trait Core: Any + Send + 'static {
     fn system_info(&self) -> SystemInfo;
@@ -1556,8 +1557,8 @@ impl<'a> Environment<'a> {
 
 /// Per-frame access to frontend callbacks and services.
 ///
-/// `Runtime` is passed to `Core::run`, `Core::load_game`, and hardware context
-/// hooks. It owns typed helpers for input polling, video/audio submission,
+/// `Runtime` is passed to `Core::run`, `Core::load_game`, hardware context
+/// hooks, and `Core::system_av_info_response`. It owns typed helpers for input polling, video/audio submission,
 /// frontend messages, hardware framebuffers, memory maps, and service queries.
 pub struct Runtime<'a> {
     state: &'a mut CoreState,

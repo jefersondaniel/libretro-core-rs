@@ -33,7 +33,15 @@ RetroArch without content. See [Running a Core](running-a-core.md).
 | `hw_context_reset` | Call `create_glow_context`, then create GPU resources. Rebuild after every reset. |
 | `run` | Query the current framebuffer, bind it, render, release your bindings, submit hardware frame and audio. |
 | `hw_context_destroy` | Delete resources while the retiring context is current; discard glow. |
+| `system_av_info_response` | Learn whether a `Runtime::request_system_av_info` change was accepted. The frontend may have destroyed and reset the context while applying it. |
 | `unload_game` / ordinary `Drop` | Abandon remaining handles without GL calls. |
+
+Frontends may destroy and reset the context at any time, including while they
+apply a geometry or timing change requested with
+`Runtime::request_system_av_info`. The library sends that request after `run`
+returns, so both hooks reach the core normally. Do not call
+`Environment::set_system_av_info` from `run`: a context destroy and reset
+arriving inside that call are skipped, because `run` still holds the core.
 
 The returned object does not own the frontend context. Do not use it from other
 threads or callbacks without a current-context guarantee. Glow commands are
