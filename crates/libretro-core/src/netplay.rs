@@ -4,8 +4,11 @@
 //! decisions, so they remain explicit `Core` trait methods while packet sending
 //! is scoped through `NetpacketSession`.
 
-use crate::raw;
+use crate::{Core, raw};
+use std::cell::Cell;
 use std::ffi::CString;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,6 +40,108 @@ pub(crate) fn begin_session() -> u64 {
 /// deinitialises the core.
 pub(crate) fn end_session() {
     ACTIVE_SESSION_GENERATION.store(NO_ACTIVE_SESSION, Ordering::SeqCst);
+}
+
+thread_local! {
+    /// The core waiting in the frontend's poll on this thread, set by
+    /// [`NetpacketSession::poll_receive`] for the duration of the frontend
+    /// call. A callback the frontend makes during the poll takes it out while
+    /// it runs the core and puts it back afterwards.
+    static POLL_TARGET: Cell<Option<*mut dyn Core>> = const { Cell::new(None) };
+
+    /// How many `Core::netpacket_receive` calls are running on this thread.
+    static RECEIVE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Puts back the poll target a callback or a poll replaced, also on unwind.
+struct RestorePollTarget(Option<*mut dyn Core>);
+
+impl Drop for RestorePollTarget {
+    fn drop(&mut self) {
+        POLL_TARGET.set(self.0);
+    }
+}
+
+/// Marks a `Core::netpacket_receive` call as running on this thread until
+/// dropped, including when it unwinds.
+struct ReceiveMark;
+
+impl ReceiveMark {
+    fn enter() -> Self {
+        RECEIVE_DEPTH.set(RECEIVE_DEPTH.get() + 1);
+        Self
+    }
+}
+
+impl Drop for ReceiveMark {
+    fn drop(&mut self) {
+        RECEIVE_DEPTH.set(RECEIVE_DEPTH.get() - 1);
+    }
+}
+
+/// A notification from the frontend that the core does not answer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NetpacketNotification<'a> {
+    Receive(Netpacket<'a>),
+    Stop,
+    Disconnected(NetplayClientId),
+}
+
+impl NetpacketNotification<'_> {
+    pub(crate) const fn callback_name(self) -> &'static str {
+        match self {
+            Self::Receive(_) => "netpacket_receive",
+            Self::Stop => "netpacket_stop",
+            Self::Disconnected(_) => "netpacket_disconnected",
+        }
+    }
+
+    /// Calls the matching `Core` method.
+    pub(crate) fn dispatch(self, core: &mut dyn Core) {
+        match self {
+            Self::Receive(packet) => {
+                let _receiving = ReceiveMark::enter();
+                core.netpacket_receive(packet);
+            }
+            Self::Stop => core.netpacket_stop(),
+            Self::Disconnected(client_id) => core.netpacket_disconnected(client_id),
+        }
+    }
+}
+
+/// Runs `f` on the core that is waiting in `NetpacketSession::poll_receive`
+/// on this thread, or returns `None` without running it when no poll is in
+/// progress here.
+///
+/// The state stays locked by the callback that polled, so the core is reached
+/// without locking and the packet without a copy. A panic is contained and
+/// answered with `fallback`; it is written to stderr because the frontend log
+/// callback lives in the locked state.
+pub(crate) fn dispatch_during_poll<T>(
+    callback_name: &'static str,
+    fallback: T,
+    f: impl FnOnce(&mut dyn Core) -> T,
+) -> Option<T> {
+    let target = POLL_TARGET.take()?;
+    let _restore = RestorePollTarget(Some(target));
+    // SAFETY: `target` was made from the `&mut dyn Core` that
+    // `poll_receive` holds on this thread while the frontend's poll, which
+    // made this callback, runs. `poll_receive` does not use that borrow until
+    // the poll returns. The target is taken out of POLL_TARGET before this
+    // reborrow and put back only after the core call, so a callback the core
+    // causes from inside `f` finds no target and never forms a second `&mut`.
+    let core = unsafe { &mut *target };
+    match catch_unwind(AssertUnwindSafe(|| f(&mut *core))) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "libretro wrapper: panic escaped core {callback_name} callback: {}",
+                crate::panic_payload_message(&*payload)
+            );
+            Some(fallback)
+        }
+    }
 }
 
 /// A multiplayer session the frontend started with `Core::netpacket_start`.
@@ -129,13 +234,66 @@ impl NetpacketSession {
         );
     }
 
-    pub fn poll_receive(self) -> bool {
+    /// Reads the packets that have arrived without waiting for the end of the
+    /// frame, delivering them to `core` before this returns.
+    ///
+    /// Pass the core itself: `session.poll_receive(self)` from `Core::run` or
+    /// from a `Core::netpacket_*` callback. While the frontend polls, it calls
+    /// `core.netpacket_receive` for each packet it reads, and it may call
+    /// `core.netpacket_disconnected`, `core.netpacket_connected` or
+    /// `core.netpacket_stop` as well. These calls reach `core` directly, in
+    /// the order the frontend makes them. A callback that calls `poll_receive`
+    /// itself can therefore be entered again before it returns.
+    ///
+    /// Returns `true` when the frontend was polled, and `false` without
+    /// calling the frontend when:
+    ///
+    /// - the frontend gave no `poll_receive` function
+    ///   ([`can_poll_receive`](Self::can_poll_receive));
+    /// - the session is no longer active, for example because a stop arrived
+    ///   during an earlier poll ([`is_active`](Self::is_active));
+    /// - it is called from a thread that is not running a core callback, which
+    ///   libretro does not allow;
+    /// - it is called from inside `Core::netpacket_receive`: the frontend
+    ///   reads every packet into one buffer, so polling there would overwrite
+    ///   the packet being handled.
+    ///
+    /// The last two cases are reported on stderr.
+    ///
+    /// A blocking read polls in a loop until the expected packet arrives, and
+    /// must give up after a short while and stop when the session ends, so a
+    /// connection problem does not freeze the frontend. Flushing outgoing
+    /// packets first ([`flush`](Self::flush)) lets the peer answer sooner.
+    pub fn poll_receive(self, core: &mut dyn Core) -> bool {
         let Some(poll_receive) = self.poll_receive else {
             return false;
         };
         if !self.is_active() {
             return false;
         }
+        if !crate::thread_holds_wrapper_state() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "libretro wrapper: NetpacketSession::poll_receive was called on a thread that \
+                 is not running a core callback; skipped the poll (libretro allows it only \
+                 from retro_run or a netpacket callback, on the frontend's thread)"
+            );
+            return false;
+        }
+        if RECEIVE_DEPTH.get() > 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "libretro wrapper: NetpacketSession::poll_receive was called from \
+                 Core::netpacket_receive; skipped the poll, which would let the frontend \
+                 overwrite the packet being received"
+            );
+            return false;
+        }
+        let target: *mut dyn Core = core;
+        let _restore = RestorePollTarget(POLL_TARGET.replace(Some(target)));
+        // SAFETY: the function comes from the frontend's start callback and
+        // stays valid while the session is active, checked above. Callbacks
+        // it makes on this thread reach `core` through POLL_TARGET.
         unsafe { poll_receive() };
         true
     }
@@ -295,6 +453,20 @@ mod tests {
         assert_eq!(NetpacketTarget::Client(NetplayClientId::new(7)).as_raw(), 7);
     }
 
+    struct IdleCore;
+
+    impl Core for IdleCore {
+        fn system_info(&self) -> crate::SystemInfo {
+            crate::SystemInfo::new("idle-netpacket-core", "0.0.0")
+        }
+
+        fn av_info(&self) -> crate::SystemAvInfo {
+            crate::SystemAvInfo::default()
+        }
+
+        fn run(&mut self, _runtime: &mut crate::Runtime<'_>) {}
+    }
+
     #[test]
     fn netpacket_session_sends_and_flushes_with_typed_targets() {
         use std::sync::atomic::AtomicUsize;
@@ -329,7 +501,8 @@ mod tests {
         .expect("send callback should create session");
         assert!(session.is_active());
         session.flush(NetpacketTarget::Client(NetplayClientId::new(7)));
-        assert!(!session.poll_receive());
+        // No poll_receive function: false without calling anything.
+        assert!(!session.poll_receive(&mut IdleCore));
         assert_eq!(SENDS.load(Ordering::SeqCst), 1);
 
         end_session();

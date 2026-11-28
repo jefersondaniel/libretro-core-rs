@@ -30,6 +30,7 @@ mod sensors;
 mod subsystem;
 mod vfs;
 
+use netplay::NetpacketNotification;
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -983,13 +984,46 @@ pub trait Core: Any + Send + 'static {
     fn disk_image_label(&mut self, _index: DiskIndex) -> Option<String> {
         None
     }
+    /// Called when the frontend starts a multiplayer session, after
+    /// `Environment::set_netpacket_interface`. Keep `session` to send packets
+    /// and to poll for incoming ones; it works until the session stops (see
+    /// [`NetpacketSession::is_active`]).
+    ///
+    /// For the host `session.client_id()` is 0 and no player has connected
+    /// yet; for a client it is greater than 0 and the client is connected.
     fn netpacket_start(&mut self, _session: NetpacketSession) {}
+
+    /// Called for each packet another player sent: between frames, or before
+    /// [`NetpacketSession::poll_receive`] returns when the core polls.
+    ///
+    /// `packet.data` is valid only during this call. Calling `poll_receive`
+    /// from here does nothing and returns `false`: the frontend reads every
+    /// packet into one buffer, so a poll would overwrite this one.
     fn netpacket_receive(&mut self, _packet: Netpacket<'_>) {}
+
+    /// Called when the multiplayer session ends, which can happen during
+    /// [`NetpacketSession::poll_receive`]. The session is no longer active
+    /// from the moment the frontend stops it, even before this call: its
+    /// sends do nothing and its polls return `false`.
     fn netpacket_stop(&mut self) {}
+
+    /// Called by the frontend every frame between calls to `run`; a good
+    /// place to send packets from.
     fn netpacket_poll(&mut self) {}
+
+    /// Called on the host when a new player connects; return `false` to drop
+    /// the player.
+    ///
+    /// During [`NetpacketSession::poll_receive`] this reaches the core
+    /// directly. When the frontend calls it from inside another of its
+    /// functions, such as a send, the core cannot be reached and the player
+    /// is dropped; the wrapper reports that on stderr.
     fn netpacket_connected(&mut self, _client_id: NetplayClientId) -> bool {
         true
     }
+
+    /// Called on the host when a player leaves or disconnects, which can
+    /// happen during [`NetpacketSession::poll_receive`].
     fn netpacket_disconnected(&mut self, _client_id: NetplayClientId) {}
     fn core_options_update_display(&mut self, _env: &mut Environment<'_>) -> bool {
         false
@@ -2734,6 +2768,11 @@ thread_local! {
     static STATE_HOLDER: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
+/// Whether this thread is running a wrapper callback that holds the state.
+fn thread_holds_wrapper_state() -> bool {
+    STATE_HOLDER.get().is_some()
+}
+
 /// Marks the state lock as held by one callback on this thread until dropped,
 /// including when the callback unwinds.
 struct StateHolderMark;
@@ -2774,7 +2813,10 @@ fn enter_state<T>(callback_name: &'static str, f: impl FnOnce(&mut CoreState) ->
     // `writeln!` with the result ignored, not `eprintln!`: a closed stderr
     // must not panic across the frontend's `extern "C"` call.
     if let Some(holder) = STATE_HOLDER.get() {
-        let hint = if holder == "retro_run" {
+        let hint = if callback_name.starts_with("netpacket_") {
+            " (the frontend reaches the core from inside its own functions only during \
+             NetpacketSession::poll_receive)"
+        } else if holder == "retro_run" {
             " (a core that changes system AV info from run should use \
              Runtime::request_system_av_info)"
         } else {
@@ -3176,33 +3218,24 @@ pub(crate) unsafe extern "C" fn netpacket_receive_trampoline(
     if buf.is_null() && len != 0 {
         return;
     }
-
-    with_state("netpacket_receive", (), |state| {
-        catch_state_callback(state, "netpacket_receive", (), |state| {
-            let data = if len == 0 {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }
-            };
-            state.with_core(|core, _| {
-                core.netpacket_receive(Netpacket {
-                    client_id: NetplayClientId::new(client_id),
-                    data,
-                });
-            });
-        });
-    });
+    let data = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: the frontend passes `len` readable bytes at `buf`, valid
+        // until this callback returns; the packet does not outlive it.
+        unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }
+    };
+    deliver_netpacket_notification(NetpacketNotification::Receive(Netpacket {
+        client_id: NetplayClientId::new(client_id),
+        data,
+    }));
 }
 
 pub(crate) unsafe extern "C" fn netpacket_stop_trampoline() {
     // The frontend's send and poll_receive functions are invalid from here
     // on, also while the stop notification itself waits to be delivered.
     netplay::end_session();
-    with_state("netpacket_stop", (), |state| {
-        catch_state_callback(state, "netpacket_stop", (), |state| {
-            state.with_core(|core, _| core.netpacket_stop());
-        });
-    });
+    deliver_netpacket_notification(NetpacketNotification::Stop);
 }
 
 pub(crate) unsafe extern "C" fn netpacket_poll_trampoline() {
@@ -3214,19 +3247,39 @@ pub(crate) unsafe extern "C" fn netpacket_poll_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn netpacket_connected_trampoline(client_id: u16) -> bool {
+    let client_id = NetplayClientId::new(client_id);
+    // A panic or a skipped callback rejects the player: fail closed.
+    if let Some(accepted) = netplay::dispatch_during_poll("netpacket_connected", false, |core| {
+        core.netpacket_connected(client_id)
+    }) {
+        return accepted;
+    }
     with_state("netpacket_connected", false, |state| {
         catch_state_callback(state, "netpacket_connected", false, |state| {
-            state.with_core(|core, _| core.netpacket_connected(NetplayClientId::new(client_id)))
+            state.with_core(|core, _| core.netpacket_connected(client_id))
         })
     })
 }
 
 pub(crate) unsafe extern "C" fn netpacket_disconnected_trampoline(client_id: u16) {
-    with_state("netpacket_disconnected", (), |state| {
-        catch_state_callback(state, "netpacket_disconnected", (), |state| {
-            state.with_core(|core, _| {
-                core.netpacket_disconnected(NetplayClientId::new(client_id));
-            });
+    deliver_netpacket_notification(NetpacketNotification::Disconnected(NetplayClientId::new(
+        client_id,
+    )));
+}
+
+/// Delivers a notification from the frontend: straight to the core when it
+/// is waiting in `NetpacketSession::poll_receive` on this thread, otherwise
+/// through the locked state.
+fn deliver_netpacket_notification(notification: NetpacketNotification<'_>) {
+    let callback_name = notification.callback_name();
+    if netplay::dispatch_during_poll(callback_name, (), |core| notification.dispatch(core))
+        .is_some()
+    {
+        return;
+    }
+    with_state(callback_name, (), |state| {
+        catch_state_callback(state, callback_name, (), |state| {
+            state.with_core(|core, _| notification.dispatch(core));
         });
     });
 }
@@ -4341,7 +4394,7 @@ mod tests {
                 b"hello",
             );
             session.flush(NetpacketTarget::Client(session.client_id()));
-            assert!(session.poll_receive());
+            assert!(session.poll_receive(self));
         }
 
         fn netpacket_receive(&mut self, packet: Netpacket<'_>) {

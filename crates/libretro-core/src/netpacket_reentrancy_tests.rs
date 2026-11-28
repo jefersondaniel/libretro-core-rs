@@ -22,13 +22,20 @@ enum Trace {
     FrontendPolled,
     CoreReceived(u16, Vec<u8>),
     CoreStopped,
+    CoreConnected(u16),
     CoreDisconnected(u16),
+    PollReturned(bool),
+    /// What the frontend got back from `connected`.
+    ConnectedAnswer(u16, bool),
 }
 
 /// A callback the scripted frontend makes into the core.
 #[derive(Clone, Copy, Debug)]
 enum FrontendCall {
+    Receive(u16, &'static [u8]),
     Stop,
+    Connected(u16),
+    Disconnected(u16),
 }
 
 struct ScriptedFrontend {
@@ -75,7 +82,17 @@ fn make_calls(calls: Vec<FrontendCall>) {
         // frontend; these calls follow the libretro netpacket ABI.
         unsafe {
             match call {
+                FrontendCall::Receive(client_id, data) => {
+                    netpacket_receive_trampoline(data.as_ptr().cast(), data.len(), client_id)
+                }
                 FrontendCall::Stop => netpacket_stop_trampoline(),
+                FrontendCall::Connected(client_id) => {
+                    let accepted = netpacket_connected_trampoline(client_id);
+                    trace(Trace::ConnectedAnswer(client_id, accepted));
+                }
+                FrontendCall::Disconnected(client_id) => {
+                    netpacket_disconnected_trampoline(client_id)
+                }
             }
         }
     }
@@ -115,6 +132,10 @@ unsafe extern "C" fn scripted_poll_receive() {
 struct ScriptedCore {
     session: Option<NetpacketSession>,
     run: fn(&mut ScriptedCore),
+    /// Runs after a received packet is traced.
+    receive: fn(&mut ScriptedCore, Netpacket<'_>),
+    /// The answer to `connected`, after it is traced.
+    connected: fn(NetplayClientId) -> bool,
 }
 
 impl Default for ScriptedCore {
@@ -122,6 +143,8 @@ impl Default for ScriptedCore {
         Self {
             session: None,
             run: |_| {},
+            receive: |_, _| {},
+            connected: |_| true,
         }
     }
 }
@@ -134,6 +157,12 @@ impl ScriptedCore {
     fn send(&self, data: &[u8]) {
         self.session()
             .send(NetpacketTarget::Broadcast, NetpacketFlags::reliable(), data);
+    }
+
+    fn poll(&mut self) -> bool {
+        let polled = self.session().poll_receive(self);
+        trace(Trace::PollReturned(polled));
+        polled
     }
 }
 
@@ -162,10 +191,16 @@ impl Core for ScriptedCore {
             packet.client_id.as_raw(),
             packet.data.to_vec(),
         ));
+        (self.receive)(self, packet);
     }
 
     fn netpacket_stop(&mut self) {
         trace(Trace::CoreStopped);
+    }
+
+    fn netpacket_connected(&mut self, client_id: NetplayClientId) -> bool {
+        trace(Trace::CoreConnected(client_id.as_raw()));
+        (self.connected)(client_id)
     }
 
     fn netpacket_disconnected(&mut self, client_id: NetplayClientId) {
@@ -185,6 +220,14 @@ fn install(configure: impl FnOnce(&mut ScriptedCore)) {
 fn start_session() {
     // SAFETY: called from outside any callback, as the frontend does.
     unsafe { netpacket_start_trampoline(0, Some(scripted_send), Some(scripted_poll_receive)) };
+}
+
+fn script_sends(calls: impl IntoIterator<Item = Vec<FrontendCall>>) {
+    frontend().calls_during_sends = calls.into_iter().collect();
+}
+
+fn script_polls(calls: impl IntoIterator<Item = Vec<FrontendCall>>) {
+    frontend().calls_during_polls = calls.into_iter().collect();
 }
 
 fn last_session() -> NetpacketSession {
@@ -249,7 +292,7 @@ fn a_stop_during_a_send_invalidates_the_session_at_once() {
             core.send(b"second");
         }
     });
-    frontend().calls_during_sends = VecDeque::from([vec![FrontendCall::Stop]]);
+    script_sends([vec![FrontendCall::Stop]]);
 
     retro_run_or_abort_on_deadlock();
 
@@ -259,6 +302,203 @@ fn a_stop_during_a_send_invalidates_the_session_at_once() {
         "{trace:?}"
     );
     assert!(!last_session().is_active());
+
+    clear_global_test_core();
+}
+
+#[test]
+fn packets_and_a_disconnect_read_during_a_poll_reach_the_core_before_it_returns() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+        }
+    });
+    script_polls([vec![
+        FrontendCall::Receive(1, b"first"),
+        FrontendCall::Receive(1, b"second"),
+        FrontendCall::Disconnected(1),
+    ]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreReceived(1, b"first".to_vec()),
+            Trace::CoreReceived(1, b"second".to_vec()),
+            Trace::CoreDisconnected(1),
+            Trace::PollReturned(true),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_stop_during_a_poll_ends_the_session_for_later_sends_and_polls() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+            core.send(b"late");
+            core.session().flush(NetpacketTarget::Broadcast);
+            core.poll();
+        }
+    });
+    script_polls([vec![FrontendCall::Receive(1, b"last"), FrontendCall::Stop]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreReceived(1, b"last".to_vec()),
+            Trace::CoreStopped,
+            Trace::PollReturned(true),
+            Trace::PollReturned(false),
+            Trace::RunEnded,
+        ]
+    );
+    assert!(!last_session().is_active());
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_poll_from_inside_netpacket_receive_is_refused() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+        };
+        core.receive = |core, _| {
+            core.poll();
+        };
+    });
+    // The second poll's calls would show if a refused poll reached the
+    // frontend.
+    script_polls([
+        vec![FrontendCall::Receive(1, b"polled")],
+        vec![FrontendCall::Receive(1, b"never")],
+    ]);
+
+    // A receive between frames, outside any poll.
+    let between_frames = b"between frames";
+    // SAFETY: called from outside any callback, as the frontend does.
+    unsafe {
+        netpacket_receive_trampoline(between_frames.as_ptr().cast(), between_frames.len(), 2)
+    };
+    // A receive delivered during a poll.
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::CoreReceived(2, b"between frames".to_vec()),
+            Trace::PollReturned(false),
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreReceived(1, b"polled".to_vec()),
+            Trace::PollReturned(false),
+            Trace::PollReturned(true),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_poll_from_a_thread_without_a_core_callback_is_refused() {
+    let _guard = serial_test_guard();
+    install(|_| {});
+    script_polls([vec![FrontendCall::Receive(1, b"never")]]);
+
+    let session = last_session();
+    let polled = std::thread::spawn(move || session.poll_receive(&mut ScriptedCore::default()))
+        .join()
+        .expect("the polling thread should not panic");
+
+    assert!(!polled);
+    assert_eq!(take_trace(), Vec::new());
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_panic_in_a_receive_during_a_poll_is_contained() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+        };
+        core.receive = |_, packet| {
+            if packet.data == b"panic" {
+                panic!("intentional netpacket_receive panic");
+            }
+        };
+    });
+    script_polls([vec![
+        FrontendCall::Receive(1, b"panic"),
+        FrontendCall::Receive(1, b"after"),
+    ]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    // The packet after the panic still reaches the core: the poll target was
+    // put back when the panic was contained.
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreReceived(1, b"panic".to_vec()),
+            Trace::CoreReceived(1, b"after".to_vec()),
+            Trace::PollReturned(true),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn connected_during_a_poll_gets_the_core_answer_and_outside_a_poll_is_rejected() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+            core.send(b"after the poll");
+        };
+        core.connected = |client_id| client_id.as_raw() == 5;
+    });
+    script_polls([vec![FrontendCall::Connected(5), FrontendCall::Connected(6)]]);
+    script_sends([vec![FrontendCall::Connected(5)]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreConnected(5),
+            Trace::ConnectedAnswer(5, true),
+            Trace::CoreConnected(6),
+            Trace::ConnectedAnswer(6, false),
+            Trace::PollReturned(true),
+            Trace::FrontendSent(b"after the poll".to_vec()),
+            // Nested outside a poll the core cannot be reached: fail closed.
+            Trace::ConnectedAnswer(5, false),
+            Trace::RunEnded,
+        ]
+    );
 
     clear_global_test_core();
 }
