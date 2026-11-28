@@ -366,6 +366,51 @@ fn packets_and_a_disconnect_read_during_a_poll_reach_the_core_before_it_returns(
 }
 
 #[test]
+fn a_callback_that_polls_during_a_poll_is_entered_again_before_its_poll_returns() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+        };
+        core.disconnected = |core, client_id| {
+            if client_id.as_raw() == 1 {
+                core.poll();
+            }
+        };
+    });
+    script_polls([
+        vec![
+            FrontendCall::Disconnected(1),
+            FrontendCall::Receive(3, b"outer"),
+        ],
+        vec![
+            FrontendCall::Disconnected(2),
+            FrontendCall::Receive(3, b"inner"),
+        ],
+    ]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreDisconnected(1),
+            Trace::FrontendPolled,
+            Trace::CoreDisconnected(2),
+            Trace::CoreReceived(3, b"inner".to_vec()),
+            Trace::PollReturned(true),
+            Trace::CoreReceived(3, b"outer".to_vec()),
+            Trace::PollReturned(true),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
 fn a_stop_during_a_poll_ends_the_session_for_later_sends_and_polls() {
     let _guard = serial_test_guard();
     install(|core| {
