@@ -322,7 +322,10 @@ impl NetpacketSession {
     }
 
     /// Sends `data` to `target`, or does nothing when the session is no longer
-    /// active.
+    /// active, or when it is called from a thread that is not running a core
+    /// callback, which libretro does not allow (reported on stderr): the
+    /// frontend's netplay state is not thread-safe, and a callback it made
+    /// back from inside the send could not reach the core there.
     ///
     /// The frontend may call the core back before this returns, for example
     /// with `Core::netpacket_disconnected` when the connection fails. Such a
@@ -337,6 +340,15 @@ impl NetpacketSession {
         if !self.is_active() {
             return;
         }
+        if !crate::thread_holds_wrapper_state() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "libretro wrapper: NetpacketSession::send was called on a thread that is not \
+                 running a core callback; dropped the packet (libretro allows it only from \
+                 retro_run or a netpacket callback, on the frontend's thread)"
+            );
+            return;
+        }
         let data_ptr = if data.is_empty() {
             ptr::null()
         } else {
@@ -346,7 +358,8 @@ impl NetpacketSession {
     }
 
     /// Sends the packets queued so far without waiting for the end of the
-    /// frame, or does nothing when the session is no longer active.
+    /// frame. Like [`send`](Self::send), it does nothing when the session is
+    /// no longer active or outside a core callback's thread.
     pub fn flush(self, target: NetpacketTarget) {
         self.send(
             target,
@@ -629,14 +642,19 @@ mod tests {
         )
         .expect("send callback should create session");
         assert!(session.is_active());
-        session.flush(NetpacketTarget::Client(NetplayClientId::new(7)));
-        // No poll_receive function: false without calling anything.
-        assert!(!session.poll_receive(&mut IdleCore));
+        // Sessions are used from inside core callbacks, which hold the state.
+        crate::tests::with_test_state(|_| {
+            session.flush(NetpacketTarget::Client(NetplayClientId::new(7)));
+            // No poll_receive function: false without calling anything.
+            assert!(!session.poll_receive(&mut IdleCore));
+        });
         assert_eq!(SENDS.load(Ordering::SeqCst), 1);
 
         end_session();
         assert!(!session.is_active());
-        session.flush(NetpacketTarget::Client(NetplayClientId::new(7)));
+        crate::tests::with_test_state(|_| {
+            session.flush(NetpacketTarget::Client(NetplayClientId::new(7)));
+        });
         assert_eq!(SENDS.load(Ordering::SeqCst), 1);
     }
 

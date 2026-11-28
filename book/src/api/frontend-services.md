@@ -275,7 +275,9 @@ fn run(&mut self, runtime: &mut Runtime<'_>) {
 session has stopped (a stop can arrive during the poll), so the loop ends.
 It also refuses, with a message on stderr, when it is called from
 `netpacket_receive`, where a poll would overwrite the packet being read, or
-from a thread that is not running a core callback.
+from a thread that is not running a core callback. `send` and `flush` also
+do nothing on such a thread: libretro allows all three only on the
+frontend's thread, from `run` or a netpacket callback.
 
 The frontend may also call the core back from inside `send` or `flush`, for
 example with `netpacket_disconnected` when a connection fails. That

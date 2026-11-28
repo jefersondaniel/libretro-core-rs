@@ -504,6 +504,25 @@ fn a_poll_from_a_thread_without_a_core_callback_is_refused() {
 }
 
 #[test]
+fn a_send_from_a_thread_without_a_core_callback_is_dropped() {
+    let _guard = serial_test_guard();
+    install(|_| {});
+    script_sends([vec![FrontendCall::Disconnected(1)]]);
+
+    let session = last_session();
+    std::thread::spawn(move || {
+        session.send(NetpacketTarget::Broadcast, NetpacketFlags::reliable(), b"x");
+        session.flush(NetpacketTarget::Broadcast);
+    })
+    .join()
+    .expect("the sending thread should not panic");
+
+    assert_eq!(take_trace(), Vec::new());
+
+    clear_global_test_core();
+}
+
+#[test]
 fn a_panic_in_a_receive_during_a_poll_is_contained() {
     let _guard = serial_test_guard();
     install(|core| {
