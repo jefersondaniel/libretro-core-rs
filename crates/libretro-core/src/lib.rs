@@ -32,6 +32,7 @@ mod vfs;
 
 use std::any::Any;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1933,7 +1934,7 @@ pub mod __private {
     }
 
     pub fn retro_set_environment(cb: raw::retro_environment_t) {
-        with_state(|state| {
+        with_state("retro_set_environment", (), |state| {
             state.callbacks.environment = cb;
             catch_state_callback(state, "retro_set_environment", (), |state| {
                 state.with_core(|core, state| {
@@ -1964,27 +1965,37 @@ pub mod __private {
     }
 
     pub fn retro_set_video_refresh(cb: raw::retro_video_refresh_t) {
-        with_state(|state| state.callbacks.video_refresh = cb);
+        with_state("retro_set_video_refresh", (), |state| {
+            state.callbacks.video_refresh = cb
+        });
     }
 
     pub fn retro_set_audio_sample(cb: raw::retro_audio_sample_t) {
-        with_state(|state| state.callbacks.audio_sample = cb);
+        with_state("retro_set_audio_sample", (), |state| {
+            state.callbacks.audio_sample = cb
+        });
     }
 
     pub fn retro_set_audio_sample_batch(cb: raw::retro_audio_sample_batch_t) {
-        with_state(|state| state.callbacks.audio_sample_batch = cb);
+        with_state("retro_set_audio_sample_batch", (), |state| {
+            state.callbacks.audio_sample_batch = cb
+        });
     }
 
     pub fn retro_set_input_poll(cb: raw::retro_input_poll_t) {
-        with_state(|state| state.callbacks.input_poll = cb);
+        with_state("retro_set_input_poll", (), |state| {
+            state.callbacks.input_poll = cb
+        });
     }
 
     pub fn retro_set_input_state(cb: raw::retro_input_state_t) {
-        with_state(|state| state.callbacks.input_state = cb);
+        with_state("retro_set_input_state", (), |state| {
+            state.callbacks.input_state = cb
+        });
     }
 
     pub fn retro_init() {
-        with_state(|state| {
+        with_state("retro_init", (), |state| {
             catch_state_callback(state, "retro_init", (), |state| {
                 state.with_core(|core, state| {
                     let mut env = Environment { state };
@@ -1995,7 +2006,7 @@ pub mod __private {
     }
 
     pub fn retro_deinit() {
-        with_state(|state| {
+        with_state("retro_deinit", (), |state| {
             catch_state_callback(state, "retro_deinit", (), |state| {
                 if let Some(core) = state.core.as_mut() {
                     core.deinit();
@@ -2017,7 +2028,7 @@ pub mod __private {
 
         // Keep the frontend-facing out-param initialized even if the core callback fails.
         unsafe { *info = RawSystemInfo::default() };
-        with_state(|state| {
+        with_state("retro_get_system_info", (), |state| {
             catch_state_callback(state, "retro_get_system_info", (), |state| {
                 if state.system_info.is_none() {
                     let system_info = state.with_core(|core, _| core.system_info());
@@ -2052,7 +2063,7 @@ pub mod __private {
 
         // Keep the frontend-facing out-param initialized even if the core callback fails.
         unsafe { *info = raw::retro_system_av_info::default() };
-        with_state(|state| {
+        with_state("retro_get_system_av_info", (), |state| {
             catch_state_callback(state, "retro_get_system_av_info", (), |state| {
                 let av = state.with_core(|core, _| core.av_info());
                 // SAFETY: `info` is provided by the frontend.
@@ -2062,7 +2073,7 @@ pub mod __private {
     }
 
     pub fn retro_set_controller_port_device(port: u32, device: u32) {
-        with_state(|state| {
+        with_state("retro_set_controller_port_device", (), |state| {
             catch_state_callback(state, "retro_set_controller_port_device", (), |state| {
                 state.with_core(|core, _| {
                     core.set_controller_port_device(
@@ -2075,7 +2086,7 @@ pub mod __private {
     }
 
     pub fn retro_reset() {
-        with_state(|state| {
+        with_state("retro_reset", (), |state| {
             catch_state_callback(state, "retro_reset", (), |state| {
                 state.with_core(|core, _| core.reset());
             });
@@ -2083,7 +2094,7 @@ pub mod __private {
     }
 
     pub fn retro_run() {
-        with_state(|state| {
+        with_state("retro_run", (), |state| {
             catch_state_callback(state, "retro_run", (), |state| {
                 state.with_core(|core, state| {
                     let mut runtime = Runtime { state };
@@ -2094,7 +2105,7 @@ pub mod __private {
     }
 
     pub fn retro_serialize_size() -> usize {
-        with_state(|state| {
+        with_state("retro_serialize_size", 0, |state| {
             catch_state_callback(state, "retro_serialize_size", 0, |state| {
                 state.with_core(|core, _| core.serialize_size())
             })
@@ -2106,7 +2117,7 @@ pub mod __private {
             return false;
         }
 
-        with_state(|state| {
+        with_state("retro_serialize", false, |state| {
             // SAFETY: Caller provided a writable buffer of `len` bytes.
             let buffer = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) };
             catch_state_callback(state, "retro_serialize", false, |state| {
@@ -2120,7 +2131,7 @@ pub mod __private {
             return false;
         }
 
-        with_state(|state| {
+        with_state("retro_unserialize", false, |state| {
             // SAFETY: Caller provided a readable buffer of `len` bytes.
             let buffer = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
             catch_state_callback(state, "retro_unserialize", false, |state| {
@@ -2130,7 +2141,7 @@ pub mod __private {
     }
 
     pub fn retro_cheat_reset() {
-        with_state(|state| {
+        with_state("retro_cheat_reset", (), |state| {
             catch_state_callback(state, "retro_cheat_reset", (), |state| {
                 state.with_core(|core, _| core.cheat_reset());
             });
@@ -2138,7 +2149,7 @@ pub mod __private {
     }
 
     pub fn retro_cheat_set(index: u32, enabled: bool, code: *const c_char) {
-        with_state(|state| {
+        with_state("retro_cheat_set", (), |state| {
             let code = if code.is_null() {
                 None
             } else {
@@ -2152,7 +2163,7 @@ pub mod __private {
     }
 
     pub fn retro_load_game(game: *const RawGameInfo) -> bool {
-        with_state(|state| {
+        with_state("retro_load_game", false, |state| {
             // SAFETY: `game` follows the libretro ABI for the duration of the call.
             let game = unsafe { GameInfo::from_raw(game) };
             catch_state_callback(state, "retro_load_game", false, |state| {
@@ -2169,7 +2180,7 @@ pub mod __private {
         info: *const RawGameInfo,
         num_info: usize,
     ) -> bool {
-        with_state(|state| {
+        with_state("retro_load_game_special", false, |state| {
             let games = if info.is_null() || num_info == 0 {
                 Vec::new()
             } else {
@@ -2189,7 +2200,7 @@ pub mod __private {
     }
 
     pub fn retro_unload_game() {
-        with_state(|state| {
+        with_state("retro_unload_game", (), |state| {
             catch_state_callback(state, "retro_unload_game", (), |state| {
                 state.with_core(|core, _| core.unload_game());
             });
@@ -2197,7 +2208,7 @@ pub mod __private {
     }
 
     pub fn retro_get_region() -> u32 {
-        with_state(|state| {
+        with_state("retro_get_region", Region::Ntsc.as_raw(), |state| {
             catch_state_callback(state, "retro_get_region", Region::Ntsc.as_raw(), |state| {
                 state.with_core(|core, _| core.region().as_raw())
             })
@@ -2205,7 +2216,7 @@ pub mod __private {
     }
 
     pub fn retro_get_memory_data(id: u32) -> *mut c_void {
-        with_state(|state| {
+        with_state("retro_get_memory_data", ptr::null_mut(), |state| {
             catch_state_callback(state, "retro_get_memory_data", ptr::null_mut(), |state| {
                 state.with_core(|core, _| {
                     core.memory_region(MemoryRegion::from_raw(id))
@@ -2216,7 +2227,7 @@ pub mod __private {
     }
 
     pub fn retro_get_memory_size(id: u32) -> usize {
-        with_state(|state| {
+        with_state("retro_get_memory_size", 0, |state| {
             catch_state_callback(state, "retro_get_memory_size", 0, |state| {
                 state.with_core(|core, _| {
                     core.memory_region(MemoryRegion::from_raw(id))
@@ -2555,13 +2566,66 @@ pub(crate) fn sanitize_cstring(value: impl AsRef<str>) -> CString {
     }
 }
 
-fn with_state<T>(f: impl FnOnce(&mut CoreState) -> T) -> T {
+thread_local! {
+    /// The wrapper callback that holds the state lock on this thread, if any.
+    ///
+    /// A frontend may call back into the core synchronously from inside a
+    /// frontend function the core called, on the same thread. Waiting for the
+    /// lock there would deadlock, so `with_state` checks this first.
+    static STATE_HOLDER: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// Marks the state lock as held by one callback on this thread until dropped,
+/// including when the callback unwinds.
+struct StateHolderMark;
+
+impl StateHolderMark {
+    fn enter(callback_name: &'static str) -> Self {
+        STATE_HOLDER.set(Some(callback_name));
+        Self
+    }
+}
+
+impl Drop for StateHolderMark {
+    fn drop(&mut self) {
+        STATE_HOLDER.set(None);
+    }
+}
+
+/// Runs one frontend entry point with the wrapper state locked.
+///
+/// `callback_name` names the entry point in diagnostics. A callback from
+/// another thread waits for the lock. A callback that arrives on the thread
+/// that already holds the lock (the frontend calling back from inside a
+/// frontend function the core called) is skipped with an error on stderr and
+/// returns `fallback`, the callback's ABI-safe default, instead of
+/// deadlocking. The frontend log callback is not used for that error because
+/// it lives in the locked state.
+fn with_state<T>(
+    callback_name: &'static str,
+    fallback: T,
+    f: impl FnOnce(&mut CoreState) -> T,
+) -> T {
+    enter_state(callback_name, f).unwrap_or(fallback)
+}
+
+/// Locks the wrapper state for `f`, or returns `None` without running it when
+/// this thread already holds the lock.
+fn enter_state<T>(callback_name: &'static str, f: impl FnOnce(&mut CoreState) -> T) -> Option<T> {
+    if let Some(holder) = STATE_HOLDER.get() {
+        eprintln!(
+            "libretro wrapper: frontend called {callback_name} while {holder} was still running \
+             on the same thread; skipped {callback_name} to avoid a deadlock"
+        );
+        return None;
+    }
     let state = STATE.get_or_init(|| Mutex::new(CoreState::default()));
     let mut guard = state.lock().unwrap_or_else(|poisoned| {
         eprintln!("libretro wrapper: recovering from poisoned state mutex after callback panic");
         poisoned.into_inner()
     });
-    f(&mut guard)
+    let _holder = StateHolderMark::enter(callback_name);
+    Some(f(&mut guard))
 }
 
 fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
@@ -2600,7 +2664,7 @@ fn catch_state_callback<T>(
 }
 
 unsafe extern "C" fn hw_context_reset_trampoline() {
-    with_state(dispatch_hw_context_reset);
+    with_state("hw_context_reset", (), dispatch_hw_context_reset);
 }
 
 fn dispatch_hw_context_reset(state: &mut CoreState) {
@@ -2617,7 +2681,7 @@ fn dispatch_hw_context_reset(state: &mut CoreState) {
 }
 
 unsafe extern "C" fn hw_context_destroy_trampoline() {
-    with_state(|state| {
+    with_state("hw_context_destroy", (), |state| {
         catch_state_callback(state, "hw_context_destroy", (), |state| {
             state.with_core(|core, state| {
                 let mut runtime = Runtime { state };
@@ -2628,7 +2692,7 @@ unsafe extern "C" fn hw_context_destroy_trampoline() {
 }
 
 unsafe extern "C" fn core_options_update_display_trampoline() -> bool {
-    with_state(|state| {
+    with_state("core_options_update_display", false, |state| {
         catch_state_callback(state, "core_options_update_display", false, |state| {
             state.with_core(|core, state| {
                 let mut env = Environment { state };
@@ -2643,7 +2707,7 @@ pub(crate) unsafe extern "C" fn audio_buffer_status_trampoline(
     occupancy: u32,
     underrun_likely: bool,
 ) {
-    with_state(|state| {
+    with_state("audio_buffer_status", (), |state| {
         catch_state_callback(state, "audio_buffer_status", (), |state| {
             let status = AudioBufferStatus::from_raw(active, occupancy, underrun_likely);
             state.with_core(|core, state| {
@@ -2656,7 +2720,7 @@ pub(crate) unsafe extern "C" fn audio_buffer_status_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn audio_callback_trampoline() {
-    with_state(|state| {
+    with_state("audio_callback", (), |state| {
         catch_state_callback(state, "audio_callback", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_audio_callback(core);
@@ -2666,7 +2730,7 @@ pub(crate) unsafe extern "C" fn audio_callback_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn audio_set_state_trampoline(enabled: bool) {
-    with_state(|state| {
+    with_state("audio_callback_state_changed", (), |state| {
         catch_state_callback(state, "audio_callback_state_changed", (), |state| {
             let enabled = AudioCallbackState::from_active(enabled);
             state.with_core(|core, state| {
@@ -2679,7 +2743,7 @@ pub(crate) unsafe extern "C" fn audio_set_state_trampoline(enabled: bool) {
 }
 
 pub(crate) unsafe extern "C" fn frame_time_trampoline(usec: raw::retro_usec_t) {
-    with_state(|state| {
+    with_state("frame_time", (), |state| {
         catch_state_callback(state, "frame_time", (), |state| {
             let time = FrameTime::from_micros(usec);
             state.with_core(|core, state| {
@@ -2695,7 +2759,7 @@ pub(crate) unsafe extern "C" fn keyboard_event_trampoline(
     character: u32,
     key_modifiers: u16,
 ) {
-    with_state(|state| {
+    with_state("keyboard_event", (), |state| {
         catch_state_callback(state, "keyboard_event", (), |state| {
             let event = KeyboardEvent::from_raw(down, keycode, character, key_modifiers);
             state.with_core(|core, state| {
@@ -2712,7 +2776,7 @@ pub(crate) unsafe extern "C" fn proc_address_trampoline(
         return None;
     }
 
-    with_state(|state| {
+    with_state("proc_address", None, |state| {
         catch_state_callback(state, "proc_address", None, |state| {
             // SAFETY: The frontend provides a non-null NUL-terminated symbol
             // name for the immediate duration of this callback.
@@ -2723,7 +2787,7 @@ pub(crate) unsafe extern "C" fn proc_address_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn location_initialized_trampoline() {
-    with_state(|state| {
+    with_state("location_initialized", (), |state| {
         catch_state_callback(state, "location_initialized", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_location_initialized(core);
@@ -2733,7 +2797,7 @@ pub(crate) unsafe extern "C" fn location_initialized_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn location_deinitialized_trampoline() {
-    with_state(|state| {
+    with_state("location_deinitialized", (), |state| {
         catch_state_callback(state, "location_deinitialized", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_location_deinitialized(core);
@@ -2743,7 +2807,7 @@ pub(crate) unsafe extern "C" fn location_deinitialized_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn camera_initialized_trampoline() {
-    with_state(|state| {
+    with_state("camera_initialized", (), |state| {
         catch_state_callback(state, "camera_initialized", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_camera_initialized(core);
@@ -2753,7 +2817,7 @@ pub(crate) unsafe extern "C" fn camera_initialized_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn camera_deinitialized_trampoline() {
-    with_state(|state| {
+    with_state("camera_deinitialized", (), |state| {
         catch_state_callback(state, "camera_deinitialized", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_camera_deinitialized(core);
@@ -2771,7 +2835,7 @@ pub(crate) unsafe extern "C" fn camera_frame_raw_trampoline(
     let Some(frame) = (unsafe { CameraRawFrame::from_raw(buffer, width, height, pitch) }) else {
         return;
     };
-    with_state(|state| {
+    with_state("camera_frame_raw", (), |state| {
         catch_state_callback(state, "camera_frame_raw", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_camera_raw_frame(core, frame);
@@ -2795,7 +2859,7 @@ pub(crate) unsafe extern "C" fn camera_frame_opengl_texture_trampoline(
         texture_target: CameraTextureTarget::new(texture_target),
         affine: transform,
     };
-    with_state(|state| {
+    with_state("camera_frame_texture", (), |state| {
         catch_state_callback(state, "camera_frame_texture", (), |state| {
             state.with_core(|core, state| {
                 state
@@ -2807,7 +2871,7 @@ pub(crate) unsafe extern "C" fn camera_frame_opengl_texture_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn disk_set_eject_state_trampoline(ejected: bool) -> bool {
-    with_state(|state| {
+    with_state("disk_set_tray_state", false, |state| {
         catch_state_callback(state, "disk_set_tray_state", false, |state| {
             state
                 .with_core(|core, _| core.disk_set_tray_state(DiskTrayState::from_ejected(ejected)))
@@ -2816,7 +2880,7 @@ pub(crate) unsafe extern "C" fn disk_set_eject_state_trampoline(ejected: bool) -
 }
 
 pub(crate) unsafe extern "C" fn disk_get_eject_state_trampoline() -> bool {
-    with_state(|state| {
+    with_state("disk_tray_state", false, |state| {
         catch_state_callback(state, "disk_tray_state", false, |state| {
             state.with_core(|core, _| core.disk_tray_state().is_ejected())
         })
@@ -2824,7 +2888,7 @@ pub(crate) unsafe extern "C" fn disk_get_eject_state_trampoline() -> bool {
 }
 
 pub(crate) unsafe extern "C" fn disk_get_image_index_trampoline() -> u32 {
-    with_state(|state| {
+    with_state("disk_image_index", 0, |state| {
         catch_state_callback(state, "disk_image_index", 0, |state| {
             state.with_core(|core, _| core.disk_image_index().as_raw())
         })
@@ -2832,7 +2896,7 @@ pub(crate) unsafe extern "C" fn disk_get_image_index_trampoline() -> u32 {
 }
 
 pub(crate) unsafe extern "C" fn disk_set_image_index_trampoline(index: u32) -> bool {
-    with_state(|state| {
+    with_state("disk_set_image_index", false, |state| {
         catch_state_callback(state, "disk_set_image_index", false, |state| {
             state.with_core(|core, _| core.disk_set_image_index(DiskIndex::new(index)))
         })
@@ -2840,7 +2904,7 @@ pub(crate) unsafe extern "C" fn disk_set_image_index_trampoline(index: u32) -> b
 }
 
 pub(crate) unsafe extern "C" fn disk_get_num_images_trampoline() -> u32 {
-    with_state(|state| {
+    with_state("disk_image_count", 0, |state| {
         catch_state_callback(state, "disk_image_count", 0, |state| {
             state.with_core(|core, _| core.disk_image_count())
         })
@@ -2851,7 +2915,7 @@ pub(crate) unsafe extern "C" fn disk_replace_image_index_trampoline(
     index: u32,
     info: *const RawGameInfo,
 ) -> bool {
-    with_state(|state| {
+    with_state("disk_replace_image_index", false, |state| {
         catch_state_callback(state, "disk_replace_image_index", false, |state| {
             let game = unsafe { GameInfo::from_raw(info) };
             state.with_core(|core, _| core.disk_replace_image_index(DiskIndex::new(index), game))
@@ -2860,7 +2924,7 @@ pub(crate) unsafe extern "C" fn disk_replace_image_index_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn disk_add_image_index_trampoline() -> bool {
-    with_state(|state| {
+    with_state("disk_add_image_index", false, |state| {
         catch_state_callback(state, "disk_add_image_index", false, |state| {
             state.with_core(|core, _| core.disk_add_image_index())
         })
@@ -2875,7 +2939,7 @@ pub(crate) unsafe extern "C" fn disk_set_initial_image_trampoline(
         return false;
     }
 
-    with_state(|state| {
+    with_state("disk_set_initial_image", false, |state| {
         catch_state_callback(state, "disk_set_initial_image", false, |state| {
             let path = unsafe { CStr::from_ptr(path) };
             state.with_core(|core, _| core.disk_set_initial_image(DiskIndex::new(index), path))
@@ -2888,7 +2952,7 @@ pub(crate) unsafe extern "C" fn disk_get_image_path_trampoline(
     out: *mut c_char,
     len: usize,
 ) -> bool {
-    with_state(|state| {
+    with_state("disk_image_path", false, |state| {
         catch_state_callback(state, "disk_image_path", false, |state| {
             let value = state.with_core(|core, _| core.disk_image_path(DiskIndex::new(index)));
             disk::write_frontend_string(value, out, len)
@@ -2901,7 +2965,7 @@ pub(crate) unsafe extern "C" fn disk_get_image_label_trampoline(
     out: *mut c_char,
     len: usize,
 ) -> bool {
-    with_state(|state| {
+    with_state("disk_image_label", false, |state| {
         catch_state_callback(state, "disk_image_label", false, |state| {
             let value = state.with_core(|core, _| core.disk_image_label(DiskIndex::new(index)));
             disk::write_frontend_string(value, out, len)
@@ -2920,7 +2984,7 @@ pub(crate) unsafe extern "C" fn netpacket_start_trampoline(
         return;
     };
 
-    with_state(|state| {
+    with_state("netpacket_start", (), |state| {
         catch_state_callback(state, "netpacket_start", (), |state| {
             state.with_core(|core, _| core.netpacket_start(session));
         });
@@ -2936,7 +3000,7 @@ pub(crate) unsafe extern "C" fn netpacket_receive_trampoline(
         return;
     }
 
-    with_state(|state| {
+    with_state("netpacket_receive", (), |state| {
         catch_state_callback(state, "netpacket_receive", (), |state| {
             let data = if len == 0 {
                 &[]
@@ -2954,7 +3018,7 @@ pub(crate) unsafe extern "C" fn netpacket_receive_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn netpacket_stop_trampoline() {
-    with_state(|state| {
+    with_state("netpacket_stop", (), |state| {
         catch_state_callback(state, "netpacket_stop", (), |state| {
             state.with_core(|core, _| core.netpacket_stop());
         });
@@ -2962,7 +3026,7 @@ pub(crate) unsafe extern "C" fn netpacket_stop_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn netpacket_poll_trampoline() {
-    with_state(|state| {
+    with_state("netpacket_poll", (), |state| {
         catch_state_callback(state, "netpacket_poll", (), |state| {
             state.with_core(|core, _| core.netpacket_poll());
         });
@@ -2970,7 +3034,7 @@ pub(crate) unsafe extern "C" fn netpacket_poll_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn netpacket_connected_trampoline(client_id: u16) -> bool {
-    with_state(|state| {
+    with_state("netpacket_connected", false, |state| {
         catch_state_callback(state, "netpacket_connected", false, |state| {
             state.with_core(|core, _| core.netpacket_connected(NetplayClientId::new(client_id)))
         })
@@ -2978,7 +3042,7 @@ pub(crate) unsafe extern "C" fn netpacket_connected_trampoline(client_id: u16) -
 }
 
 pub(crate) unsafe extern "C" fn netpacket_disconnected_trampoline(client_id: u16) {
-    with_state(|state| {
+    with_state("netpacket_disconnected", (), |state| {
         catch_state_callback(state, "netpacket_disconnected", (), |state| {
             state.with_core(|core, _| {
                 core.netpacket_disconnected(NetplayClientId::new(client_id));
@@ -2993,6 +3057,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::MutexGuard;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct CapturedContentOverride {
@@ -4855,6 +4920,11 @@ mod tests {
             .expect("lifecycle count mutex poisoned")
     }
 
+    /// Locks the wrapper state from the test thread, outside any callback.
+    fn with_test_state<T>(f: impl FnOnce(&mut CoreState) -> T) -> T {
+        enter_state("test", f).expect("tests enter the wrapper state from outside any callback")
+    }
+
     fn serial_test_guard() -> MutexGuard<'static, ()> {
         TEST_SERIAL_GUARD
             .get_or_init(|| Mutex::new(()))
@@ -4863,7 +4933,7 @@ mod tests {
     }
 
     fn install_global_test_core(core: impl Core) {
-        with_state(|state| {
+        with_test_state(|state| {
             state.reset_frontend_state();
             let bundle = create_core(core);
             state.event_handlers = bundle.event_handlers;
@@ -4872,7 +4942,7 @@ mod tests {
     }
 
     fn clear_global_test_core() {
-        with_state(|state| {
+        with_test_state(|state| {
             state.reset_frontend_state();
             state.core = None;
         });
@@ -6998,7 +7068,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(core_options_env);
             let mut env = Environment { state };
             assert!(env.set_core_options_update_display_callback());
@@ -7642,7 +7712,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.audio_callback_available());
@@ -7681,7 +7751,7 @@ mod tests {
             ]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.clear_audio_callback());
@@ -7730,7 +7800,7 @@ mod tests {
             ]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.set_audio_buffer_status_callback(false));
@@ -7773,7 +7843,7 @@ mod tests {
             vec![FrameTime::from_micros(17_000), FrameTime::from_micros(-1)]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.clear_frame_time_callback());
@@ -7847,7 +7917,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.set_proc_address_callback());
@@ -7887,7 +7957,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(
@@ -7932,7 +8002,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             let interface = env
@@ -8029,7 +8099,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.set_disk_control_interface());
@@ -8126,7 +8196,7 @@ mod tests {
             ]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.clear_disk_control_interface());
@@ -8157,7 +8227,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.set_netpacket_interface(Some("proto\0v1")));
@@ -8236,7 +8306,7 @@ mod tests {
             ]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.clear_netpacket_interface());
@@ -8805,7 +8875,7 @@ mod tests {
         captured.accept_any_context = true;
         drop(captured);
 
-        let callbacks = with_state(|state| {
+        let callbacks = with_test_state(|state| {
             state.reset_frontend_state();
             state.core = Some(Box::new(LifecycleRecordingCore));
             state.callbacks.environment = Some(capture_hw_render_env);
@@ -8839,7 +8909,7 @@ mod tests {
             }
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.reset_frontend_state();
             state.core = None;
         });
@@ -9015,6 +9085,76 @@ mod tests {
         __private::retro_run();
         __private::retro_reset();
 
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn same_thread_nested_callback_is_skipped_instead_of_deadlocking() {
+        let _guard = serial_test_guard();
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        install_global_test_core(RunPanicThenResetCore {
+            reset_calls: Arc::clone(&reset_calls),
+        });
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let nested_entry = std::thread::spawn(move || {
+            let results = with_test_state(|_| {
+                __private::retro_reset();
+                let region = __private::retro_get_region();
+                let serialize_size = __private::retro_serialize_size();
+                (region, serialize_size)
+            });
+            sender.send(results).expect("test receiver should be alive");
+        });
+
+        let (region, serialize_size) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                eprintln!("a nested same-thread callback deadlocked on the wrapper state");
+                std::process::abort();
+            });
+        nested_entry
+            .join()
+            .expect("nested entry thread should not panic");
+
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(region, Region::Ntsc.as_raw());
+        assert_eq!(serialize_size, 0);
+        assert_eq!(STATE_HOLDER.get(), None);
+
+        __private::retro_reset();
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn callback_from_another_thread_waits_for_the_state_lock() {
+        let _guard = serial_test_guard();
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        install_global_test_core(RunPanicThenResetCore {
+            reset_calls: Arc::clone(&reset_calls),
+        });
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let other_thread = with_test_state(|_| {
+            let other_thread = std::thread::spawn(move || {
+                __private::retro_reset();
+                sender.send(()).expect("test receiver should be alive");
+            });
+            assert!(
+                receiver.recv_timeout(Duration::from_millis(100)).is_err(),
+                "a callback from another thread must wait while the state is held"
+            );
+            other_thread
+        });
+
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the waiting callback should run once the state is released");
+        other_thread.join().expect("other thread should not panic");
         assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
 
         clear_global_test_core();
