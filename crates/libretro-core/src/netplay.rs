@@ -7,23 +7,72 @@
 use crate::raw;
 use std::ffi::CString;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The generation of the session the frontend started last and has not
+/// stopped, or [`NO_ACTIVE_SESSION`].
+///
+/// Process-wide like the wrapper state: a frontend runs one netplay session
+/// for the loaded core at a time.
+static ACTIVE_SESSION_GENERATION: AtomicU64 = AtomicU64::new(NO_ACTIVE_SESSION);
+
+/// The last generation handed to a session.
+static LAST_SESSION_GENERATION: AtomicU64 = AtomicU64::new(NO_ACTIVE_SESSION);
+
+/// The generation value that no session carries.
+const NO_ACTIVE_SESSION: u64 = 0;
+
+/// Makes a new session generation the active one and returns it, called when
+/// the frontend starts a session. The previous session, if any, stops being
+/// active.
+pub(crate) fn begin_session() -> u64 {
+    // Starts at 1, so no session carries NO_ACTIVE_SESSION; a u64 counter
+    // does not wrap in practice.
+    let generation = LAST_SESSION_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    ACTIVE_SESSION_GENERATION.store(generation, Ordering::SeqCst);
+    generation
+}
+
+/// Leaves no session active, called when the frontend stops the session or
+/// deinitialises the core.
+pub(crate) fn end_session() {
+    ACTIVE_SESSION_GENERATION.store(NO_ACTIVE_SESSION, Ordering::SeqCst);
+}
+
+/// A multiplayer session the frontend started with `Core::netpacket_start`.
+///
+/// The session holds the frontend's `send` and `poll_receive` functions.
+/// libretro makes them valid only until the frontend stops the session, so
+/// once `Core::netpacket_stop` is on its way (or the core is deinitialised,
+/// or the frontend starts a new session) the session is no longer active:
+/// [`send`](Self::send) and [`flush`](Self::flush) do nothing and
+/// [`poll_receive`](Self::poll_receive) returns `false`, and a core never
+/// calls a function the frontend has invalidated. [`is_active`](Self::is_active)
+/// tells which case applies.
+///
+/// libretro allows these calls only on the frontend's thread, from
+/// `Core::run` or from one of the `Core::netpacket_*` callbacks.
 #[derive(Clone, Copy, Debug)]
 pub struct NetpacketSession {
     client_id: NetplayClientId,
+    generation: u64,
     send: raw::retro_netpacket_send_t,
     poll_receive: raw::retro_netpacket_poll_receive_t,
 }
 
 impl NetpacketSession {
+    /// Builds the session for `generation`, or `None` when the frontend gave
+    /// no `send` function.
     pub(crate) const fn new(
         client_id: NetplayClientId,
+        generation: u64,
         send: raw::retro_netpacket_send_t,
         poll_receive: raw::retro_netpacket_poll_receive_t,
     ) -> Option<Self> {
         if send.is_some() {
             Some(Self {
                 client_id,
+                generation,
                 send,
                 poll_receive,
             })
@@ -32,18 +81,36 @@ impl NetpacketSession {
         }
     }
 
+    /// The local player's client id: 0 for the host, greater than 0 for a
+    /// client connected to a host.
     pub const fn client_id(self) -> NetplayClientId {
         self.client_id
     }
 
+    /// Whether the frontend gave a `poll_receive` function, so
+    /// [`poll_receive`](Self::poll_receive) can read packets before the end of
+    /// the frame.
     pub const fn can_poll_receive(self) -> bool {
         self.poll_receive.is_some()
     }
 
+    /// Whether this is the session the frontend is running: it has not been
+    /// stopped, the core has not been deinitialised, and no newer session has
+    /// started. An inactive session sends nothing and polls nothing.
+    pub fn is_active(self) -> bool {
+        self.generation != NO_ACTIVE_SESSION
+            && ACTIVE_SESSION_GENERATION.load(Ordering::SeqCst) == self.generation
+    }
+
+    /// Sends `data` to `target`, or does nothing when the session is no longer
+    /// active.
     pub fn send(self, target: NetpacketTarget, flags: NetpacketFlags, data: &[u8]) {
         let Some(send) = self.send else {
             return;
         };
+        if !self.is_active() {
+            return;
+        }
         let data_ptr = if data.is_empty() {
             ptr::null()
         } else {
@@ -52,6 +119,8 @@ impl NetpacketSession {
         unsafe { send(flags.as_raw(), data_ptr, data.len(), target.as_raw()) };
     }
 
+    /// Sends the packets queued so far without waiting for the end of the
+    /// frame, or does nothing when the session is no longer active.
     pub fn flush(self, target: NetpacketTarget) {
         self.send(
             target,
@@ -64,6 +133,9 @@ impl NetpacketSession {
         let Some(poll_receive) = self.poll_receive else {
             return false;
         };
+        if !self.is_active() {
+            return false;
+        }
         unsafe { poll_receive() };
         true
     }
@@ -225,6 +297,10 @@ mod tests {
 
     #[test]
     fn netpacket_session_sends_and_flushes_with_typed_targets() {
+        use std::sync::atomic::AtomicUsize;
+
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+
         unsafe extern "C" fn capture_send(
             flags: i32,
             buf: *const std::ffi::c_void,
@@ -238,11 +314,58 @@ mod tests {
             assert!(buf.is_null());
             assert_eq!(len, 0);
             assert_eq!(client_id, 7);
+            SENDS.fetch_add(1, Ordering::SeqCst);
         }
 
-        let session = NetpacketSession::new(NetplayClientId::host(), Some(capture_send), None)
-            .expect("send callback should create session");
+        // The active session is process-wide, shared with the wrapper tests.
+        let _guard = crate::tests::serial_test_guard();
+        SENDS.store(0, Ordering::SeqCst);
+        let session = NetpacketSession::new(
+            NetplayClientId::host(),
+            begin_session(),
+            Some(capture_send),
+            None,
+        )
+        .expect("send callback should create session");
+        assert!(session.is_active());
         session.flush(NetpacketTarget::Client(NetplayClientId::new(7)));
         assert!(!session.poll_receive());
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+
+        end_session();
+        assert!(!session.is_active());
+        session.flush(NetpacketTarget::Client(NetplayClientId::new(7)));
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_new_session_replaces_the_previous_one() {
+        unsafe extern "C" fn ignore_send(
+            _flags: i32,
+            _buf: *const std::ffi::c_void,
+            _len: usize,
+            _client_id: u16,
+        ) {
+        }
+
+        let _guard = crate::tests::serial_test_guard();
+        let first = NetpacketSession::new(
+            NetplayClientId::host(),
+            begin_session(),
+            Some(ignore_send),
+            None,
+        )
+        .expect("send callback should create session");
+        let second = NetpacketSession::new(
+            NetplayClientId::host(),
+            begin_session(),
+            Some(ignore_send),
+            None,
+        )
+        .expect("send callback should create session");
+        assert!(!first.is_active());
+        assert!(second.is_active());
+        end_session();
+        assert!(!second.is_active());
     }
 }

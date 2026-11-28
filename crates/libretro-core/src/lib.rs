@@ -2067,6 +2067,8 @@ pub mod __private {
                     core.deinit();
                 }
             });
+            // A session the frontend never stopped ends with the core.
+            netplay::end_session();
             state.end_content_session();
             state.reset_frontend_state();
             state.core = None;
@@ -3147,9 +3149,15 @@ pub(crate) unsafe extern "C" fn netpacket_start_trampoline(
     send_fn: raw::retro_netpacket_send_t,
     poll_receive_fn: raw::retro_netpacket_poll_receive_t,
 ) {
-    let Some(session) =
-        NetpacketSession::new(NetplayClientId::new(client_id), send_fn, poll_receive_fn)
-    else {
+    // A new start replaces any session the core still holds, even when the
+    // callback below is skipped.
+    let generation = netplay::begin_session();
+    let Some(session) = NetpacketSession::new(
+        NetplayClientId::new(client_id),
+        generation,
+        send_fn,
+        poll_receive_fn,
+    ) else {
         return;
     };
 
@@ -3187,6 +3195,9 @@ pub(crate) unsafe extern "C" fn netpacket_receive_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn netpacket_stop_trampoline() {
+    // The frontend's send and poll_receive functions are invalid from here
+    // on, also while the stop notification itself waits to be delivered.
+    netplay::end_session();
     with_state("netpacket_stop", (), |state| {
         catch_state_callback(state, "netpacket_stop", (), |state| {
             state.with_core(|core, _| core.netpacket_stop());
@@ -3219,6 +3230,9 @@ pub(crate) unsafe extern "C" fn netpacket_disconnected_trampoline(client_id: u16
         });
     });
 }
+
+#[cfg(test)]
+mod netpacket_reentrancy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5090,18 +5104,18 @@ mod tests {
     }
 
     /// Locks the wrapper state from the test thread, outside any callback.
-    fn with_test_state<T>(f: impl FnOnce(&mut CoreState) -> T) -> T {
+    pub(crate) fn with_test_state<T>(f: impl FnOnce(&mut CoreState) -> T) -> T {
         enter_state("test", f).expect("tests enter the wrapper state from outside any callback")
     }
 
-    fn serial_test_guard() -> MutexGuard<'static, ()> {
+    pub(crate) fn serial_test_guard() -> MutexGuard<'static, ()> {
         TEST_SERIAL_GUARD
             .get_or_init(|| Mutex::new(()))
             .lock()
             .expect("test serial guard mutex poisoned")
     }
 
-    fn install_global_test_core(core: impl Core) {
+    pub(crate) fn install_global_test_core(core: impl Core) {
         with_test_state(|state| {
             state.reset_frontend_state();
             let bundle = create_core(core);
@@ -5110,7 +5124,7 @@ mod tests {
         });
     }
 
-    fn clear_global_test_core() {
+    pub(crate) fn clear_global_test_core() {
         with_test_state(|state| {
             state.reset_frontend_state();
             state.core = None;
@@ -9592,7 +9606,7 @@ mod tests {
     /// Runs `retro_run` on its own thread, so nested callbacks arrive on the
     /// thread that holds the state, and aborts if it does not return:
     /// a deadlocked thread would keep the state locked for every later test.
-    fn retro_run_or_abort_on_deadlock() {
+    pub(crate) fn retro_run_or_abort_on_deadlock() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let run = std::thread::spawn(move || {
             __private::retro_run();
@@ -9892,9 +9906,9 @@ mod tests {
         clear_global_test_core();
     }
 
-    static AV_CHANGE_FACTORY_BUILDS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static AV_CHANGE_FACTORY_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
-    fn counting_av_change_factory() -> CoreBundle {
+    pub(crate) fn counting_av_change_factory() -> CoreBundle {
         AV_CHANGE_FACTORY_BUILDS.fetch_add(1, Ordering::SeqCst);
         create_core(AvChangeCore::new(Arc::new(Mutex::new(Vec::new()))))
     }
