@@ -877,3 +877,20 @@ fn notifications_left_by_a_callback_that_unwinds_are_dropped() {
 
     clear_global_test_core();
 }
+
+#[test]
+fn a_start_without_a_send_function_leaves_no_session_active() {
+    let _guard = serial_test_guard();
+    install(|_| {});
+    let first = last_session();
+    assert!(first.is_active());
+
+    // SAFETY: called from outside any callback, as the frontend does.
+    unsafe { netpacket_start_trampoline(0, None, Some(scripted_poll_receive)) };
+
+    assert!(!first.is_active());
+    assert_eq!(frontend().sessions.len(), 1, "the core got no session");
+    assert!(!crate::netplay::session_is_active_for_tests());
+
+    clear_global_test_core();
+}

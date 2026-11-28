@@ -3258,6 +3258,9 @@ pub(crate) unsafe extern "C" fn netpacket_start_trampoline(
         send_fn,
         poll_receive_fn,
     ) else {
+        // No send function, so no session the core could use: leave none
+        // active rather than a generation nobody holds.
+        netplay::end_session();
         return;
     };
 

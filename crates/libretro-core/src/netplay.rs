@@ -45,6 +45,12 @@ pub(crate) fn end_session() {
     ACTIVE_SESSION_GENERATION.store(NO_ACTIVE_SESSION, Ordering::SeqCst);
 }
 
+/// Whether any session is active, for tests that hold no session to ask.
+#[cfg(test)]
+pub(crate) fn session_is_active_for_tests() -> bool {
+    ACTIVE_SESSION_GENERATION.load(Ordering::SeqCst) != NO_ACTIVE_SESSION
+}
+
 thread_local! {
     /// The core waiting in the frontend's poll on this thread, set by
     /// [`NetpacketSession::poll_receive`] for the duration of the frontend
