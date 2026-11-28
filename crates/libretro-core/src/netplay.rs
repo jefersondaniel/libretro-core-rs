@@ -185,6 +185,7 @@ pub(crate) fn drop_deferred_notifications() {
 fn deliver_deferred_notifications(core: &mut dyn Core) {
     while let Some(deferred) = take_deferred_notification() {
         let notification = deferred.as_notification();
+        let _named = crate::NameStateHolder::enter(notification.callback_name());
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| notification.dispatch(&mut *core))) {
             write_contained_panic(notification.callback_name(), &*payload);
         }
@@ -223,6 +224,7 @@ pub(crate) fn dispatch_during_poll<T>(
     // reborrow and put back only after the core call, so a callback the core
     // causes from inside `f` finds no target and never forms a second `&mut`.
     let core = unsafe { &mut *target };
+    let named = crate::NameStateHolder::enter(callback_name);
     let value = match catch_unwind(AssertUnwindSafe(|| f(&mut *core))) {
         Ok(value) => value,
         Err(payload) => {
@@ -230,6 +232,7 @@ pub(crate) fn dispatch_during_poll<T>(
             fallback
         }
     };
+    drop(named);
     // Still with the target taken: what this callback caused reaches the
     // core before anything the frontend delivers next.
     deliver_deferred_notifications(core);

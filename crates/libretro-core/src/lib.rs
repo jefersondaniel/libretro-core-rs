@@ -2778,6 +2778,24 @@ thread_local! {
     static STATE_HOLDER: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
+/// Names a netpacket callback delivered from inside the callback that holds
+/// the state as the one running, until dropped, so diagnostics about a
+/// callback the frontend makes meanwhile name it rather than the callback
+/// that delivered it.
+struct NameStateHolder(Option<&'static str>);
+
+impl NameStateHolder {
+    fn enter(callback_name: &'static str) -> Self {
+        Self(STATE_HOLDER.replace(Some(callback_name)))
+    }
+}
+
+impl Drop for NameStateHolder {
+    fn drop(&mut self) {
+        STATE_HOLDER.set(self.0);
+    }
+}
+
 /// Whether this thread is running a wrapper callback that holds the state.
 fn thread_holds_wrapper_state() -> bool {
     STATE_HOLDER.get().is_some()
@@ -2867,7 +2885,6 @@ fn deliver_deferred_netpacket_notifications(state: &mut CoreState, content_sessi
     if !netplay::has_deferred_notifications() {
         return;
     }
-    let holder = STATE_HOLDER.get();
     while let Some(deferred) = netplay::take_deferred_notification() {
         if state.content_session != content_session || state.core.is_none() {
             netplay::drop_deferred_notifications();
@@ -2875,14 +2892,11 @@ fn deliver_deferred_netpacket_notifications(state: &mut CoreState, content_sessi
         }
         let notification = deferred.as_notification();
         let callback_name = notification.callback_name();
-        // Diagnostics name the callback being delivered, not the one that
-        // caused it.
-        STATE_HOLDER.set(Some(callback_name));
+        let _named = NameStateHolder::enter(callback_name);
         catch_state_callback(state, callback_name, (), |state| {
             state.with_core(|core, _| notification.dispatch(core));
         });
     }
-    STATE_HOLDER.set(holder);
 }
 
 fn panic_payload_message(payload: &(dyn Any + Send)) -> String {

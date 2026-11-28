@@ -411,6 +411,44 @@ fn a_callback_that_polls_during_a_poll_is_entered_again_before_its_poll_returns(
 }
 
 #[test]
+fn diagnostics_name_the_callback_delivered_during_a_poll() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.send(b"frame");
+            core.poll();
+            trace(Trace::Holder(crate::STATE_HOLDER.get()));
+        };
+        core.receive = |_, _| trace(Trace::Holder(crate::STATE_HOLDER.get()));
+        core.disconnected = |_, _| trace(Trace::Holder(crate::STATE_HOLDER.get()));
+    });
+    script_sends([vec![FrontendCall::Disconnected(1)]]);
+    script_polls([vec![FrontendCall::Receive(2, b"polled")]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendSent(b"frame".to_vec()),
+            // Delivered at poll entry.
+            Trace::CoreDisconnected(1),
+            Trace::Holder(Some("netpacket_disconnected")),
+            Trace::FrontendPolled,
+            // Dispatched directly during the poll.
+            Trace::CoreReceived(2, b"polled".to_vec()),
+            Trace::Holder(Some("netpacket_receive")),
+            Trace::PollReturned(true),
+            Trace::Holder(Some("retro_run")),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
 fn a_stop_during_a_poll_ends_the_session_for_later_sends_and_polls() {
     let _guard = serial_test_guard();
     install(|core| {
