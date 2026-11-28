@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/jefersondaniel/libretro-core-rs/compare/libretro-core-v1.0.0...libretro-core-v1.1.0) (2026-11-28)
+
+
+### Features
+
+* **av:** request system AV info changes from run without deadlocking ([#7](https://github.com/jefersondaniel/libretro-core-rs/issues/7)) ([bc0c57d](https://github.com/jefersondaniel/libretro-core-rs/commit/bc0c57d671e451803dac2a290d1a79d358348642))
+
 ## [1.0.0](https://github.com/jefersondaniel/libretro-core-rs/compare/libretro-core-v0.3.1...libretro-core-v1.0.0) (2026-09-06)
 
 
