@@ -265,9 +265,9 @@ pub(crate) fn dispatch_during_poll<T>(
 ///   core can take it: right after the callback that sent returns, or at the
 ///   start of the next `poll_receive` if that comes first. A connect arriving
 ///   then cannot wait for an answer and the player is rejected. A stop makes
-///   the session inactive at once, even before it is delivered, so a later
-///   `poll_receive` returns `false` and the stop arrives when the callback
-///   returns.
+///   the session inactive at once, even before it is delivered: sends do
+///   nothing from then on, and a later `poll_receive` delivers what is
+///   waiting, the stop included, and returns `false` without polling.
 ///
 /// Notifications still waiting when the content is unloaded or the core is
 /// deinitialised are dropped with the session they belong to.
@@ -380,22 +380,24 @@ impl NetpacketSession {
     /// itself can therefore be entered again before it returns.
     ///
     /// Notifications that arrived earlier, during a [`send`](Self::send), are
-    /// delivered to `core` first, before the frontend is polled.
+    /// delivered to `core` first, in order, before the frontend is polled.
+    /// That includes a stop: when the session has stopped, `poll_receive`
+    /// still delivers what is waiting, then returns `false` without polling.
     ///
     /// Returns `true` when the frontend was polled, and `false` without
     /// calling the frontend when:
     ///
     /// - the frontend gave no `poll_receive` function
     ///   ([`can_poll_receive`](Self::can_poll_receive));
-    /// - the session is no longer active, for example because a stop arrived
-    ///   during an earlier poll or send ([`is_active`](Self::is_active));
     /// - it is called from a thread that is not running a core callback, which
     ///   libretro does not allow;
     /// - it is called from inside `Core::netpacket_receive`: the frontend
     ///   reads every packet into one buffer, so polling there would overwrite
-    ///   the packet being handled.
+    ///   the packet being handled;
+    /// - the session is no longer active, for example because a stop arrived
+    ///   during an earlier poll or send ([`is_active`](Self::is_active)).
     ///
-    /// The last two cases are reported on stderr.
+    /// The second and third cases are reported on stderr and deliver nothing.
     ///
     /// A blocking read polls in a loop until the expected packet arrives, and
     /// must give up after a short while and stop when the session ends, so a
@@ -405,9 +407,6 @@ impl NetpacketSession {
         let Some(poll_receive) = self.poll_receive else {
             return false;
         };
-        if !self.is_active() {
-            return false;
-        }
         if !crate::thread_holds_wrapper_state() {
             let _ = writeln!(
                 std::io::stderr(),
@@ -426,9 +425,11 @@ impl NetpacketSession {
             );
             return false;
         }
+        // Everything waiting, in arrival order, also when the session has
+        // already stopped: a stop reported during a send comes with the
+        // packets and disconnects the frontend reported before it.
         deliver_deferred_notifications(core);
         if !self.is_active() {
-            // One of them was a stop.
             return false;
         }
         let target: *mut dyn Core = core;

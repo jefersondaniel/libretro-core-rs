@@ -284,8 +284,9 @@ example with `netpacket_disconnected` when a connection fails. That
 notification does not interrupt the code that sent: it is delivered right
 after the callback that sent returns (here, after `run`), or at the start of
 the next `poll_receive`. Once the frontend stops the session,
-`NetpacketSession::is_active` is `false` and `send`, `flush` and
-`poll_receive` do nothing, even before `netpacket_stop` is delivered.
+`NetpacketSession::is_active` is `false`, even before `netpacket_stop` is
+delivered: `send` and `flush` do nothing, and `poll_receive` only delivers
+what is waiting (the stop included) and returns `false` without polling.
 
 `NetpacketTarget` is `Client(NetplayClientId)` or `Broadcast`.
 `NetpacketFlags` is built with `reliable()`, `unreliable()` or

@@ -717,7 +717,7 @@ fn a_deferred_disconnect_is_delivered_at_poll_entry_before_the_polled_packets() 
 }
 
 #[test]
-fn a_poll_after_a_stop_during_a_send_calls_nothing_and_the_stop_comes_after_run() {
+fn a_poll_after_a_stop_during_a_send_delivers_what_came_with_it_without_polling() {
     let _guard = serial_test_guard();
     install(|core| {
         core.run = |core| {
@@ -725,7 +725,7 @@ fn a_poll_after_a_stop_during_a_send_calls_nothing_and_the_stop_comes_after_run(
             core.poll();
         }
     });
-    script_sends([vec![FrontendCall::Stop]]);
+    script_sends([vec![FrontendCall::Receive(1, b"final"), FrontendCall::Stop]]);
     script_polls([vec![FrontendCall::Receive(2, b"never")]]);
 
     retro_run_or_abort_on_deadlock();
@@ -735,9 +735,10 @@ fn a_poll_after_a_stop_during_a_send_calls_nothing_and_the_stop_comes_after_run(
         vec![
             Trace::RunBegan,
             Trace::FrontendSent(b"frame".to_vec()),
+            Trace::CoreReceived(1, b"final".to_vec()),
+            Trace::CoreStopped,
             Trace::PollReturned(false),
             Trace::RunEnded,
-            Trace::CoreStopped,
         ]
     );
 
