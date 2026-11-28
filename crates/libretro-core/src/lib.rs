@@ -34,6 +34,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io::Write;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
@@ -2754,17 +2755,28 @@ fn with_state<T>(
 /// Locks the wrapper state for `f`, or returns `None` without running it when
 /// this thread already holds the lock.
 fn enter_state<T>(callback_name: &'static str, f: impl FnOnce(&mut CoreState) -> T) -> Option<T> {
+    // `writeln!` with the result ignored, not `eprintln!`: a closed stderr
+    // must not panic across the frontend's `extern "C"` call.
     if let Some(holder) = STATE_HOLDER.get() {
-        eprintln!(
+        let hint = if holder == "retro_run" {
+            " (a core that changes system AV info from run should use \
+             Runtime::request_system_av_info)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            std::io::stderr(),
             "libretro wrapper: frontend called {callback_name} while {holder} was still running \
-             on the same thread; skipped {callback_name} to avoid a deadlock (a core that changes \
-             system AV info from run should use Runtime::request_system_av_info)"
+             on the same thread; skipped {callback_name} to avoid a deadlock{hint}"
         );
         return None;
     }
     let state = STATE.get_or_init(|| Mutex::new(CoreState::default()));
     let mut guard = state.lock().unwrap_or_else(|poisoned| {
-        eprintln!("libretro wrapper: recovering from poisoned state mutex after callback panic");
+        let _ = writeln!(
+            std::io::stderr(),
+            "libretro wrapper: recovering from poisoned state mutex after callback panic"
+        );
         poisoned.into_inner()
     });
     let _holder = StateHolderMark::enter(callback_name);
@@ -9249,10 +9261,13 @@ mod tests {
                 let serialize_size = __private::retro_serialize_size();
                 (region, serialize_size)
             });
-            sender.send(results).expect("test receiver should be alive");
+            let holder_after = STATE_HOLDER.get();
+            sender
+                .send((results, holder_after))
+                .expect("test receiver should be alive");
         });
 
-        let (region, serialize_size) = receiver
+        let ((region, serialize_size), holder_after) = receiver
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| {
                 eprintln!("a nested same-thread callback deadlocked on the wrapper state");
@@ -9265,7 +9280,7 @@ mod tests {
         assert_eq!(reset_calls.load(Ordering::SeqCst), 0);
         assert_eq!(region, Region::Ntsc.as_raw());
         assert_eq!(serialize_size, 0);
-        assert_eq!(STATE_HOLDER.get(), None);
+        assert_eq!(holder_after, None);
 
         __private::retro_reset();
         assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
@@ -9927,6 +9942,31 @@ mod tests {
         );
         with_test_state(|state| assert!(state.core.is_some()));
 
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn panic_out_of_the_state_clears_the_holder_and_recovers_the_lock() {
+        let _guard = serial_test_guard();
+        install_global_test_core(LifecycleRecordingCore);
+
+        let unwound = catch_unwind(|| {
+            with_test_state(|_| panic!("intentional panic while holding the wrapper state"))
+        });
+        assert!(unwound.is_err());
+        assert_eq!(STATE_HOLDER.get(), None);
+
+        // The next entry on the same thread runs on the recovered lock
+        // instead of being skipped as nested.
+        assert_eq!(
+            enter_state("test", |state| state.core.is_some()),
+            Some(true)
+        );
+
+        STATE
+            .get()
+            .expect("the state was initialised above")
+            .clear_poison();
         clear_global_test_core();
     }
 }
