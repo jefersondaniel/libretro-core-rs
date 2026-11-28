@@ -134,5 +134,6 @@ The normal lifecycle is:
 Hardware-rendered cores add `hw_context_reset` and `hw_context_destroy`. The
 frontend owns the context and may recreate it, so GL symbols and GL object
 handles are context-lifetime state. A change of AV info requested with
-`Runtime::request_system_av_info` is one such moment: the frontend may destroy
-and reset the context while it applies the change, at the end of `retro_run`.
+`Runtime::request_system_av_info` may be one such moment: depending on the
+frontend, the context is reset inside that call, on a later frame, or not at
+all.

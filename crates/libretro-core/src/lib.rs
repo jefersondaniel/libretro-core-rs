@@ -1000,9 +1000,17 @@ pub trait Core: Any + Send + 'static {
     /// Receives the frontend's answer to `Runtime::request_system_av_info`.
     ///
     /// Called once per sent request, at the end of the `retro_run` that sent
-    /// it and after every callback the frontend made while applying it (such
-    /// as `hw_context_destroy` and `hw_context_reset`). A request made from
-    /// here is sent at the end of the next `retro_run`.
+    /// it and after every callback the frontend made during the call. When
+    /// `accepted` is `false`, the frontend kept its previous geometry and
+    /// timing, so `av_info` should go back to reporting them.
+    ///
+    /// The response only carries the frontend's answer. Frontends differ in
+    /// how they apply an accepted change: some destroy and reset the hardware
+    /// context inside the call (before this response), some do it later, and
+    /// some resize in place with no reset at all. Keep GPU setup in
+    /// `hw_context_reset`, not here.
+    ///
+    /// A request made from here is sent at the end of the next `retro_run`.
     fn system_av_info_response(
         &mut self,
         _response: SystemAvInfoResponse,
@@ -1799,13 +1807,19 @@ impl<'a> Runtime<'a> {
     /// Asks the frontend to adopt new geometry and timing
     /// (`RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`) at the end of this `retro_run`.
     ///
-    /// The library sends the request after `Core::run` returns and before
-    /// `retro_run` returns, with no wrapper state held. A frontend may
-    /// reinitialise its video and audio drivers inside that call and call back
-    /// into the core on the same thread: `hw_context_destroy`,
-    /// `hw_context_reset`, `av_info`, and others. Those callbacks reach this
-    /// core normally, in the frontend's order, so `av_info` should already
-    /// report the requested values. The answer then arrives once in
+    /// The library sends the request only after `Core::run` returns, and
+    /// before `retro_run` returns, with no wrapper state held. A frame
+    /// submitted in the same `run` therefore still goes to the frontend under
+    /// the previous AV info and must fit the previous `max_width` and
+    /// `max_height`.
+    ///
+    /// A frontend may reinitialise its video and audio drivers inside that
+    /// call and call back into the core on the same thread:
+    /// `hw_context_destroy`, `hw_context_reset`, `av_info`, and others. Those
+    /// callbacks reach this core normally, in the frontend's order, so
+    /// `av_info` should already report the requested values. Other frontends
+    /// reset the context later or resize in place without a reset; do not
+    /// rely on either. The answer arrives once in
     /// `Core::system_av_info_response`, still inside the same `retro_run`.
     ///
     /// If `run` requests several times, the last request wins. A request made
@@ -9967,6 +9981,69 @@ mod tests {
             .get()
             .expect("the state was initialised above")
             .clear_poison();
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn frontend_that_keeps_the_context_answers_without_destroy_or_reset() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+        synchronous_av_frontend().change = FrontendAvChange::KeepContext;
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::Run,
+                AvChangeEvent::AvInfo,
+                AvChangeEvent::Response(SystemAvInfoResponse {
+                    info: larger_av_info(),
+                    accepted: true,
+                }),
+            ]
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn frontend_that_resets_on_the_next_frame_delivers_the_hooks_after_the_response() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+        synchronous_av_frontend().change = FrontendAvChange::ReinitialiseContextNextFrame;
+
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::Run,
+                AvChangeEvent::AvInfo,
+                AvChangeEvent::Response(SystemAvInfoResponse {
+                    info: larger_av_info(),
+                    accepted: true,
+                }),
+            ]
+        );
+
+        reinitialise_context_between_frames();
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::ContextDestroy,
+                AvChangeEvent::ContextReset {
+                    creating_glow_context_allowed: true,
+                },
+                AvChangeEvent::Run,
+            ]
+        );
+        assert_eq!(synchronous_av_frontend().system_av_info_calls.len(), 1);
+
         clear_global_test_core();
     }
 }

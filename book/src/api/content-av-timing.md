@@ -140,15 +140,24 @@ existing timing. When timing changes, or the frame must grow past the current
 `Runtime::request_system_av_info`:
 
 ```rust,ignore
+fn av_info(&self) -> SystemAvInfo {
+    self.active
+}
+
 fn run(&mut self, runtime: &mut Runtime<'_>) {
+    // The request below is sent only after run returns, so this frame still
+    // goes out under the previous AV info and must fit the previous
+    // max_width/max_height.
+    self.submit_frame(runtime);
+
     if self.mode_changed {
-        // av_info must already report the new values: the frontend may ask
-        // for them while it applies the change.
-        self.av = fixed_system_av_info(640, 480, 59.94, 48_000.0);
-        runtime.request_system_av_info(self.av);
         self.mode_changed = false;
+        self.previous = self.active;
+        // av_info reports the new values from now on: the frontend may ask
+        // for them while it applies the change.
+        self.active = fixed_system_av_info(640, 480, 59.94, 48_000.0);
+        runtime.request_system_av_info(self.active);
     }
-    // ... submit frame
 }
 
 fn system_av_info_response(
@@ -157,19 +166,23 @@ fn system_av_info_response(
     _runtime: &mut Runtime<'_>,
 ) {
     if !response.accepted {
-        // The frontend kept its previous geometry and timing.
+        // The frontend kept its previous geometry and timing: go back to them.
+        self.active = self.previous;
     }
 }
 ```
 
-The request is sent when `run` returns, still inside the same `retro_run`.
-Frontends may reinitialise their video and audio drivers during that call and
-call back into the core before it returns: `hw_context_destroy`, then
-`hw_context_reset`, then `av_info`. The library makes the call with no state
-held, so those callbacks reach your core in the frontend's order, and
-`create_glow_context` works in that reset as in any other. The answer arrives
-once in `Core::system_av_info_response`, after those callbacks and before
-`retro_run` returns.
+The request is sent when `run` returns, still inside the same `retro_run`, and
+the answer arrives once in `Core::system_av_info_response` before `retro_run`
+returns. The library makes the call with no state held, so anything the
+frontend calls back during it reaches your core in the frontend's order.
+
+Frontends apply an accepted change differently. Some reinitialise their video
+and audio drivers inside the call, so `hw_context_destroy`, `hw_context_reset`
+and `av_info` arrive before the response (`create_glow_context` works in that
+reset as in any other). Some reset the context later, between frames. Some
+resize in place and never reset the context. The response only tells you the
+frontend's answer: keep GPU setup in `hw_context_reset`, not in the response.
 
 If `run` requests more than once, the last request wins. A request made outside
 `run` (in `load_game`, a context hook, or `system_av_info_response` itself) is
