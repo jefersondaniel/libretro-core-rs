@@ -201,30 +201,94 @@ if let Some(perf) = perf {
 
 ## Netplay Packets
 
-When a core wants to participate in netplay, it installs a packet handler
-through `Environment` and receives a `NetpacketSession` from the wrapper:
+A core that exchanges its own packets during a netplay session sets the
+netpacket interface in `init` or `load_game` (libretro allows one or the
+other, not both). The optional protocol version replaces the core version
+when the frontend checks that two players can talk to each other:
 
 ```rust,ignore
-fn on_netpacket_receive(&mut self, session: &NetpacketSession, packet: Netpacket<'_>) {
-    let from = packet.client_id();
-    self.apply_remote_input(from, packet.data());
+fn init(&mut self, env: &mut Environment<'_>) {
+    env.set_netpacket_interface(Some("my-link-cable 1"));
+}
+```
+
+The frontend then calls the `Core::netpacket_*` methods. `netpacket_start`
+hands the core a `NetpacketSession`; keep it, it is `Copy`:
+
+```rust,ignore
+fn netpacket_start(&mut self, session: NetpacketSession) {
+    // 0 is the host; a client has a number greater than 0.
+    self.local_player = session.client_id();
+    self.session = Some(session);
 }
 
+fn netpacket_receive(&mut self, packet: Netpacket<'_>) {
+    // `packet.data` is only valid during this call: copy what you keep.
+    self.remote_input.insert(packet.client_id, packet.data.to_vec());
+}
+
+fn netpacket_stop(&mut self) {
+    self.session = None;
+}
+
+fn netpacket_connected(&mut self, _client_id: NetplayClientId) -> bool {
+    // Host only: return false to drop the player, for example when full.
+    self.remote_input.len() < MAX_REMOTE_PLAYERS
+}
+
+fn netpacket_disconnected(&mut self, client_id: NetplayClientId) {
+    self.remote_input.remove(&client_id);
+}
+```
+
+Packets normally arrive between frames. A core that needs the peer's
+packet for the frame it is running can read without waiting for the end of
+the frame: flush what it sent, then call `poll_receive` with itself, so the
+packets read reach `netpacket_receive` before `poll_receive` returns. Poll
+in a loop to block, but give up after a short while so a connection problem
+does not freeze the frontend, and stop when the session ends:
+
+```rust,ignore
 fn run(&mut self, runtime: &mut Runtime<'_>) {
-    if let Some(session) = self.netpacket_session.as_ref() {
+    if let Some(session) = self.session {
         session.send(
             NetpacketTarget::Broadcast,
             NetpacketFlags::reliable(),
             &self.local_input_packet(),
         );
         session.flush(NetpacketTarget::Broadcast);
+
+        if session.can_poll_receive() {
+            let give_up_at = Instant::now() + Duration::from_millis(100);
+            while !self.has_remote_input_for(self.frame)
+                && Instant::now() < give_up_at
+                && session.poll_receive(self)
+            {}
+        }
     }
+    self.frame += 1;
+    // ... emulate the frame and submit video and audio ...
 }
 ```
 
+`poll_receive` returns `false`, without calling the frontend, once the
+session has stopped (a stop can arrive during the poll), so the loop ends.
+It also refuses, with a message on stderr, when it is called from
+`netpacket_receive`, where a poll would overwrite the packet being read, or
+from a thread that is not running a core callback.
+
+The frontend may also call the core back from inside `send` or `flush`, for
+example with `netpacket_disconnected` when a connection fails. That
+notification does not interrupt the code that sent: it is delivered right
+after the callback that sent returns (here, after `run`), or at the start of
+the next `poll_receive`. Once the frontend stops the session,
+`NetpacketSession::is_active` is `false` and `send`, `flush` and
+`poll_receive` do nothing, even before `netpacket_stop` is delivered.
+
 `NetpacketTarget` is `Client(NetplayClientId)` or `Broadcast`.
-`NetpacketFlags` is built with `reliable()`, `unreliable()`, and
-`unsequenced()` constructors that can be combined.
+`NetpacketFlags` is built with `reliable()`, `unreliable()` or
+`unsequenced()`, and `with_flush_hint(true)` sends it and everything queued
+before it at once.
 
 ## Frontend State Queries
 
