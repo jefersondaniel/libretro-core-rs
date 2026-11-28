@@ -106,6 +106,7 @@ Common `Runtime` jobs:
 | Environment callback | `Core::on_set_environment`, `Environment` |
 | Content loading | `Core::load_game`, `GameInfo` |
 | AV information | `Core::av_info`, `SystemAvInfo` |
+| AV information change during `run` | `Runtime::request_system_av_info`, `Core::system_av_info_response` |
 | Per-frame execution | `Core::run`, `Runtime` |
 | Hardware context reset | `Core::hw_context_reset`, `Runtime::create_glow_context` |
 | Hardware context destroy | `Core::hw_context_destroy` |
@@ -132,4 +133,7 @@ The normal lifecycle is:
 
 Hardware-rendered cores add `hw_context_reset` and `hw_context_destroy`. The
 frontend owns the context and may recreate it, so GL symbols and GL object
-handles are context-lifetime state.
+handles are context-lifetime state. A change of AV info requested with
+`Runtime::request_system_av_info` may be one such moment: depending on the
+frontend, the context is reset inside that call, on a later frame, or not at
+all.

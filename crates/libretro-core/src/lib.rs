@@ -32,14 +32,16 @@ mod vfs;
 
 use std::any::Any;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io::Write;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 pub use av::{
-    GameGeometry, SystemAvInfo, SystemTiming, bounded_game_geometry,
+    GameGeometry, SystemAvInfo, SystemAvInfoResponse, SystemTiming, bounded_game_geometry,
     exact_audio_frames_per_video_frame, fixed_system_av_info, game_geometry, silent_stereo_frames,
     silent_stereo_frames_for_video_frame, system_av_info,
 };
@@ -901,7 +903,8 @@ pub fn create_core<C: Core>(mut core: C) -> CoreBundle {
 ///
 /// Required methods describe metadata, AV timing, and per-frame execution.
 /// Optional methods cover setup, content loading, savestates, disk control,
-/// hardware-render lifecycle, netpacket callbacks, and other libretro surfaces.
+/// hardware-render lifecycle, AV info change responses, netpacket callbacks,
+/// and other libretro surfaces.
 /// Export an implementation with `export_core!`.
 pub trait Core: Any + Send + 'static {
     fn system_info(&self) -> SystemInfo;
@@ -993,6 +996,27 @@ pub trait Core: Any + Send + 'static {
     }
     fn hw_context_reset(&mut self, _runtime: &mut Runtime<'_>) {}
     fn hw_context_destroy(&mut self, _runtime: &mut Runtime<'_>) {}
+
+    /// Receives the frontend's answer to `Runtime::request_system_av_info`.
+    ///
+    /// Called once per sent request, at the end of the `retro_run` that sent
+    /// it and after every callback the frontend made during the call. When
+    /// `accepted` is `false`, the frontend kept its previous geometry and
+    /// timing, so `av_info` should go back to reporting them.
+    ///
+    /// The response only carries the frontend's answer. Frontends differ in
+    /// how they apply an accepted change: some destroy and reset the hardware
+    /// context inside the call (before this response), some do it later, and
+    /// some resize in place with no reset at all. Keep GPU setup in
+    /// `hw_context_reset`, not here.
+    ///
+    /// A request made from here is sent at the end of the next `retro_run`.
+    fn system_av_info_response(
+        &mut self,
+        _response: SystemAvInfoResponse,
+        _runtime: &mut Runtime<'_>,
+    ) {
+    }
 }
 
 /// Typed wrapper around libretro environment commands.
@@ -1542,8 +1566,8 @@ impl<'a> Environment<'a> {
 
 /// Per-frame access to frontend callbacks and services.
 ///
-/// `Runtime` is passed to `Core::run`, `Core::load_game`, and hardware context
-/// hooks. It owns typed helpers for input polling, video/audio submission,
+/// `Runtime` is passed to `Core::run`, `Core::load_game`, hardware context
+/// hooks, and `Core::system_av_info_response`. It owns typed helpers for input polling, video/audio submission,
 /// frontend messages, hardware framebuffers, memory maps, and service queries.
 pub struct Runtime<'a> {
     state: &'a mut CoreState,
@@ -1780,6 +1804,38 @@ impl<'a> Runtime<'a> {
         self.environment().set_geometry(geometry)
     }
 
+    /// Asks the frontend to adopt new geometry and timing
+    /// (`RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`) at the end of this `retro_run`.
+    ///
+    /// The library sends the request only after `Core::run` returns, and
+    /// before `retro_run` returns, with no wrapper state held. A frame
+    /// submitted in the same `run` therefore still goes to the frontend under
+    /// the previous AV info and must fit the previous `max_width` and
+    /// `max_height`.
+    ///
+    /// A frontend may reinitialise its video and audio drivers inside that
+    /// call and call back into the core on the same thread:
+    /// `hw_context_destroy`, `hw_context_reset`, `av_info`, and others. Those
+    /// callbacks reach this core normally, in the frontend's order, so
+    /// `av_info` should already report the requested values. Other frontends
+    /// reset the context later or resize in place without a reset; do not
+    /// rely on either. The answer arrives once in
+    /// `Core::system_av_info_response`, still inside the same `retro_run`.
+    ///
+    /// If `run` requests several times, the last request wins. A request made
+    /// outside `run` (in `load_game`, a context hook, or
+    /// `system_av_info_response`) is sent at the end of the next `retro_run`.
+    /// A request is dropped, unsent and unanswered, when `run` panics, when
+    /// the `load_game` that made it fails, and on `unload_game` and `deinit`.
+    /// If the frontend unloads the content or deinitialises the core while it
+    /// applies the request, no response is delivered.
+    ///
+    /// Use `set_geometry` instead when only the visible size changes within
+    /// the current `max_width` and `max_height`.
+    pub fn request_system_av_info(&mut self, info: SystemAvInfo) {
+        self.state.requested_system_av_info = Some(info);
+    }
+
     pub fn set_message(&mut self, message: impl AsRef<str>, frames: u32) -> bool {
         self.environment().set_message(message, frames)
     }
@@ -1933,7 +1989,7 @@ pub mod __private {
     }
 
     pub fn retro_set_environment(cb: raw::retro_environment_t) {
-        with_state(|state| {
+        with_state("retro_set_environment", (), |state| {
             state.callbacks.environment = cb;
             catch_state_callback(state, "retro_set_environment", (), |state| {
                 state.with_core(|core, state| {
@@ -1964,27 +2020,37 @@ pub mod __private {
     }
 
     pub fn retro_set_video_refresh(cb: raw::retro_video_refresh_t) {
-        with_state(|state| state.callbacks.video_refresh = cb);
+        with_state("retro_set_video_refresh", (), |state| {
+            state.callbacks.video_refresh = cb
+        });
     }
 
     pub fn retro_set_audio_sample(cb: raw::retro_audio_sample_t) {
-        with_state(|state| state.callbacks.audio_sample = cb);
+        with_state("retro_set_audio_sample", (), |state| {
+            state.callbacks.audio_sample = cb
+        });
     }
 
     pub fn retro_set_audio_sample_batch(cb: raw::retro_audio_sample_batch_t) {
-        with_state(|state| state.callbacks.audio_sample_batch = cb);
+        with_state("retro_set_audio_sample_batch", (), |state| {
+            state.callbacks.audio_sample_batch = cb
+        });
     }
 
     pub fn retro_set_input_poll(cb: raw::retro_input_poll_t) {
-        with_state(|state| state.callbacks.input_poll = cb);
+        with_state("retro_set_input_poll", (), |state| {
+            state.callbacks.input_poll = cb
+        });
     }
 
     pub fn retro_set_input_state(cb: raw::retro_input_state_t) {
-        with_state(|state| state.callbacks.input_state = cb);
+        with_state("retro_set_input_state", (), |state| {
+            state.callbacks.input_state = cb
+        });
     }
 
     pub fn retro_init() {
-        with_state(|state| {
+        with_state("retro_init", (), |state| {
             catch_state_callback(state, "retro_init", (), |state| {
                 state.with_core(|core, state| {
                     let mut env = Environment { state };
@@ -1995,12 +2061,13 @@ pub mod __private {
     }
 
     pub fn retro_deinit() {
-        with_state(|state| {
+        with_state("retro_deinit", (), |state| {
             catch_state_callback(state, "retro_deinit", (), |state| {
                 if let Some(core) = state.core.as_mut() {
                     core.deinit();
                 }
             });
+            state.end_content_session();
             state.reset_frontend_state();
             state.core = None;
         });
@@ -2017,7 +2084,7 @@ pub mod __private {
 
         // Keep the frontend-facing out-param initialized even if the core callback fails.
         unsafe { *info = RawSystemInfo::default() };
-        with_state(|state| {
+        with_state("retro_get_system_info", (), |state| {
             catch_state_callback(state, "retro_get_system_info", (), |state| {
                 if state.system_info.is_none() {
                     let system_info = state.with_core(|core, _| core.system_info());
@@ -2052,7 +2119,7 @@ pub mod __private {
 
         // Keep the frontend-facing out-param initialized even if the core callback fails.
         unsafe { *info = raw::retro_system_av_info::default() };
-        with_state(|state| {
+        with_state("retro_get_system_av_info", (), |state| {
             catch_state_callback(state, "retro_get_system_av_info", (), |state| {
                 let av = state.with_core(|core, _| core.av_info());
                 // SAFETY: `info` is provided by the frontend.
@@ -2062,7 +2129,7 @@ pub mod __private {
     }
 
     pub fn retro_set_controller_port_device(port: u32, device: u32) {
-        with_state(|state| {
+        with_state("retro_set_controller_port_device", (), |state| {
             catch_state_callback(state, "retro_set_controller_port_device", (), |state| {
                 state.with_core(|core, _| {
                     core.set_controller_port_device(
@@ -2075,7 +2142,7 @@ pub mod __private {
     }
 
     pub fn retro_reset() {
-        with_state(|state| {
+        with_state("retro_reset", (), |state| {
             catch_state_callback(state, "retro_reset", (), |state| {
                 state.with_core(|core, _| core.reset());
             });
@@ -2083,18 +2150,31 @@ pub mod __private {
     }
 
     pub fn retro_run() {
-        with_state(|state| {
-            catch_state_callback(state, "retro_run", (), |state| {
+        let system_av_info_request = with_state("retro_run", None, |state| {
+            let completed = catch_state_callback(state, "retro_run", false, |state| {
                 state.with_core(|core, state| {
                     let mut runtime = Runtime { state };
                     core.run(&mut runtime);
                 });
+                true
             });
+            if !completed {
+                // A run that panicked may have left its request half-made.
+                state.requested_system_av_info = None;
+                return None;
+            }
+            // The core is back in its slot here. Take the request so the
+            // environment call below happens with the state unlocked.
+            state.take_system_av_info_request()
         });
+        // Still inside retro_run, where libretro allows SET_SYSTEM_AV_INFO.
+        if let Some(request) = system_av_info_request {
+            send_system_av_info_request(request);
+        }
     }
 
     pub fn retro_serialize_size() -> usize {
-        with_state(|state| {
+        with_state("retro_serialize_size", 0, |state| {
             catch_state_callback(state, "retro_serialize_size", 0, |state| {
                 state.with_core(|core, _| core.serialize_size())
             })
@@ -2106,7 +2186,7 @@ pub mod __private {
             return false;
         }
 
-        with_state(|state| {
+        with_state("retro_serialize", false, |state| {
             // SAFETY: Caller provided a writable buffer of `len` bytes.
             let buffer = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) };
             catch_state_callback(state, "retro_serialize", false, |state| {
@@ -2120,7 +2200,7 @@ pub mod __private {
             return false;
         }
 
-        with_state(|state| {
+        with_state("retro_unserialize", false, |state| {
             // SAFETY: Caller provided a readable buffer of `len` bytes.
             let buffer = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
             catch_state_callback(state, "retro_unserialize", false, |state| {
@@ -2130,7 +2210,7 @@ pub mod __private {
     }
 
     pub fn retro_cheat_reset() {
-        with_state(|state| {
+        with_state("retro_cheat_reset", (), |state| {
             catch_state_callback(state, "retro_cheat_reset", (), |state| {
                 state.with_core(|core, _| core.cheat_reset());
             });
@@ -2138,7 +2218,7 @@ pub mod __private {
     }
 
     pub fn retro_cheat_set(index: u32, enabled: bool, code: *const c_char) {
-        with_state(|state| {
+        with_state("retro_cheat_set", (), |state| {
             let code = if code.is_null() {
                 None
             } else {
@@ -2152,15 +2232,20 @@ pub mod __private {
     }
 
     pub fn retro_load_game(game: *const RawGameInfo) -> bool {
-        with_state(|state| {
+        with_state("retro_load_game", false, |state| {
             // SAFETY: `game` follows the libretro ABI for the duration of the call.
             let game = unsafe { GameInfo::from_raw(game) };
-            catch_state_callback(state, "retro_load_game", false, |state| {
+            let loaded = catch_state_callback(state, "retro_load_game", false, |state| {
                 state.with_core(|core, state| {
                     let mut runtime = Runtime { state };
                     core.load_game(game, &mut runtime)
                 })
-            })
+            });
+            if !loaded {
+                // A request from content that did not load must not reach the next one.
+                state.requested_system_av_info = None;
+            }
+            loaded
         })
     }
 
@@ -2169,7 +2254,7 @@ pub mod __private {
         info: *const RawGameInfo,
         num_info: usize,
     ) -> bool {
-        with_state(|state| {
+        with_state("retro_load_game_special", false, |state| {
             let games = if info.is_null() || num_info == 0 {
                 Vec::new()
             } else {
@@ -2179,25 +2264,31 @@ pub mod __private {
                     .filter_map(|entry| unsafe { GameInfo::from_raw(entry) })
                     .collect::<Vec<_>>()
             };
-            catch_state_callback(state, "retro_load_game_special", false, |state| {
+            let loaded = catch_state_callback(state, "retro_load_game_special", false, |state| {
                 state.with_core(|core, state| {
                     let mut runtime = Runtime { state };
                     core.load_game_special(SubsystemId::new(game_type), &games, &mut runtime)
                 })
-            })
+            });
+            if !loaded {
+                // A request from content that did not load must not reach the next one.
+                state.requested_system_av_info = None;
+            }
+            loaded
         })
     }
 
     pub fn retro_unload_game() {
-        with_state(|state| {
+        with_state("retro_unload_game", (), |state| {
             catch_state_callback(state, "retro_unload_game", (), |state| {
                 state.with_core(|core, _| core.unload_game());
             });
+            state.end_content_session();
         });
     }
 
     pub fn retro_get_region() -> u32 {
-        with_state(|state| {
+        with_state("retro_get_region", Region::Ntsc.as_raw(), |state| {
             catch_state_callback(state, "retro_get_region", Region::Ntsc.as_raw(), |state| {
                 state.with_core(|core, _| core.region().as_raw())
             })
@@ -2205,7 +2296,7 @@ pub mod __private {
     }
 
     pub fn retro_get_memory_data(id: u32) -> *mut c_void {
-        with_state(|state| {
+        with_state("retro_get_memory_data", ptr::null_mut(), |state| {
             catch_state_callback(state, "retro_get_memory_data", ptr::null_mut(), |state| {
                 state.with_core(|core, _| {
                     core.memory_region(MemoryRegion::from_raw(id))
@@ -2216,7 +2307,7 @@ pub mod __private {
     }
 
     pub fn retro_get_memory_size(id: u32) -> usize {
-        with_state(|state| {
+        with_state("retro_get_memory_size", 0, |state| {
             catch_state_callback(state, "retro_get_memory_size", 0, |state| {
                 state.with_core(|core, _| {
                     core.memory_region(MemoryRegion::from_raw(id))
@@ -2458,6 +2549,66 @@ struct CoreState {
     hw_render: Option<RawHwRenderCallback>,
     creating_glow_context_allowed: bool,
     hw_render_context_negotiation: Option<raw::retro_hw_render_context_negotiation_interface>,
+    requested_system_av_info: Option<SystemAvInfo>,
+    /// Counts `retro_unload_game` and `retro_deinit` calls, so an answer to
+    /// a request is delivered only to the content session that made it.
+    content_session: u64,
+}
+
+/// A system AV info change taken out of the locked state, ready to be sent
+/// to the frontend with no lock held.
+struct SystemAvInfoRequest {
+    environment: raw::retro_environment_t,
+    info: SystemAvInfo,
+    content_session: u64,
+}
+
+impl SystemAvInfoRequest {
+    /// Sends `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO` and returns the
+    /// frontend's answer, `false` when there is no environment callback.
+    fn send(&self) -> bool {
+        let Some(environment) = self.environment else {
+            return false;
+        };
+        let mut info = self.info.as_raw();
+        // SAFETY: `environment` comes from the frontend via the libretro ABI,
+        // and `info` outlives the call. No wrapper state is locked here, so
+        // the frontend may call back into the core before this returns.
+        unsafe {
+            environment(
+                raw::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO,
+                (&mut info as *mut raw::retro_system_av_info).cast::<c_void>(),
+            )
+        }
+    }
+}
+
+/// Sends a request taken at the end of `retro_run`, then delivers the answer
+/// to `Core::system_av_info_response`.
+///
+/// Callbacks the frontend makes during the environment call lock the state
+/// themselves and reach the restored core. A request they make stays in the
+/// state for the end of the next `retro_run`, so one `retro_run` sends at
+/// most one request. If the frontend unloaded the content or deinitialised
+/// the core during the call, the answer is dropped: it belongs to a session
+/// that has ended, and no core is built to receive it.
+fn send_system_av_info_request(request: SystemAvInfoRequest) {
+    let accepted = request.send();
+    let response = SystemAvInfoResponse {
+        info: request.info,
+        accepted,
+    };
+    with_state("system_av_info_response", (), |state| {
+        if state.content_session != request.content_session || state.core.is_none() {
+            return;
+        }
+        catch_state_callback(state, "system_av_info_response", (), |state| {
+            state.with_core(|core, state| {
+                let mut runtime = Runtime { state };
+                core.system_av_info_response(response, &mut runtime);
+            });
+        });
+    });
 }
 
 impl CoreState {
@@ -2471,8 +2622,9 @@ impl CoreState {
             bundle.core
         });
         let mut restore_guard = CoreRestoreGuard::new(self, core);
-        let result = f(restore_guard.core_mut(), self);
-        self.core = Some(restore_guard.into_core());
+        let (core, state) = restore_guard.parts();
+        let result = f(core, state);
+        restore_guard.restore();
         result
     }
 
@@ -2488,53 +2640,69 @@ impl CoreState {
         self.hw_render = None;
         self.creating_glow_context_allowed = false;
         self.hw_render_context_negotiation = None;
+        self.requested_system_av_info = None;
+    }
+
+    fn take_system_av_info_request(&mut self) -> Option<SystemAvInfoRequest> {
+        self.requested_system_av_info
+            .take()
+            .map(|info| SystemAvInfoRequest {
+                environment: self.callbacks.environment,
+                info,
+                content_session: self.content_session,
+            })
+    }
+
+    /// Ends the current content session: an unsent request is dropped, and
+    /// an answer still on its way is not delivered.
+    fn end_content_session(&mut self) {
+        self.requested_system_av_info = None;
+        self.content_session = self.content_session.wrapping_add(1);
     }
 }
 
 unsafe impl Send for CoreState {}
 
-struct CoreRestoreGuard {
-    state: *mut CoreState,
+/// Holds the core taken out of its slot for one callback and puts it back,
+/// also when the callback unwinds.
+///
+/// The guard owns the only borrow of the state while the core is out, and
+/// lends the core and the state to the callback as two disjoint borrows.
+struct CoreRestoreGuard<'a> {
+    state: &'a mut CoreState,
     core: Option<Box<dyn Core>>,
-    armed: bool,
 }
 
-impl CoreRestoreGuard {
-    fn new(state: &mut CoreState, core: Box<dyn Core>) -> Self {
+impl<'a> CoreRestoreGuard<'a> {
+    fn new(state: &'a mut CoreState, core: Box<dyn Core>) -> Self {
         Self {
             state,
             core: Some(core),
-            armed: true,
         }
     }
 
-    fn core_mut(&mut self) -> &mut dyn Core {
-        self.core
+    fn parts(&mut self) -> (&mut dyn Core, &mut CoreState) {
+        let core = self
+            .core
             .as_deref_mut()
-            .expect("libretro core restore guard always owns a core")
+            .expect("libretro core restore guard always owns a core");
+        (core, &mut *self.state)
     }
 
-    fn into_core(mut self) -> Box<dyn Core> {
-        self.armed = false;
-        self.core
-            .take()
-            .expect("libretro core restore guard always owns a core")
+    /// Puts the core back after the callback returned normally.
+    fn restore(mut self) {
+        self.state.core = self.core.take();
     }
 }
 
-impl Drop for CoreRestoreGuard {
+impl Drop for CoreRestoreGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-
-        if let Some(core) = self.core.take() {
-            // SAFETY: The guard is created from the active `CoreState` stack
-            // borrow and is dropped before that state can go out of scope.
-            let state = unsafe { &mut *self.state };
-            if state.core.is_none() {
-                state.core = Some(core);
-            }
+        // Reached with a core only when the callback unwound: keep a core the
+        // callback may have installed, otherwise put this one back.
+        if let Some(core) = self.core.take()
+            && self.state.core.is_none()
+        {
+            self.state.core = Some(core);
         }
     }
 }
@@ -2555,13 +2723,78 @@ pub(crate) fn sanitize_cstring(value: impl AsRef<str>) -> CString {
     }
 }
 
-fn with_state<T>(f: impl FnOnce(&mut CoreState) -> T) -> T {
+thread_local! {
+    /// The wrapper callback that holds the state lock on this thread, if any.
+    ///
+    /// A frontend may call back into the core synchronously from inside a
+    /// frontend function the core called, on the same thread. Waiting for the
+    /// lock there would deadlock, so `with_state` checks this first.
+    static STATE_HOLDER: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// Marks the state lock as held by one callback on this thread until dropped,
+/// including when the callback unwinds.
+struct StateHolderMark;
+
+impl StateHolderMark {
+    fn enter(callback_name: &'static str) -> Self {
+        STATE_HOLDER.set(Some(callback_name));
+        Self
+    }
+}
+
+impl Drop for StateHolderMark {
+    fn drop(&mut self) {
+        STATE_HOLDER.set(None);
+    }
+}
+
+/// Runs one frontend entry point with the wrapper state locked.
+///
+/// `callback_name` names the entry point in diagnostics. A callback from
+/// another thread waits for the lock. A callback that arrives on the thread
+/// that already holds the lock (the frontend calling back from inside a
+/// frontend function the core called) is skipped with an error on stderr and
+/// returns `fallback`, the callback's ABI-safe default, instead of
+/// deadlocking. The frontend log callback is not used for that error because
+/// it lives in the locked state.
+fn with_state<T>(
+    callback_name: &'static str,
+    fallback: T,
+    f: impl FnOnce(&mut CoreState) -> T,
+) -> T {
+    enter_state(callback_name, f).unwrap_or(fallback)
+}
+
+/// Locks the wrapper state for `f`, or returns `None` without running it when
+/// this thread already holds the lock.
+fn enter_state<T>(callback_name: &'static str, f: impl FnOnce(&mut CoreState) -> T) -> Option<T> {
+    // `writeln!` with the result ignored, not `eprintln!`: a closed stderr
+    // must not panic across the frontend's `extern "C"` call.
+    if let Some(holder) = STATE_HOLDER.get() {
+        let hint = if holder == "retro_run" {
+            " (a core that changes system AV info from run should use \
+             Runtime::request_system_av_info)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "libretro wrapper: frontend called {callback_name} while {holder} was still running \
+             on the same thread; skipped {callback_name} to avoid a deadlock{hint}"
+        );
+        return None;
+    }
     let state = STATE.get_or_init(|| Mutex::new(CoreState::default()));
     let mut guard = state.lock().unwrap_or_else(|poisoned| {
-        eprintln!("libretro wrapper: recovering from poisoned state mutex after callback panic");
+        let _ = writeln!(
+            std::io::stderr(),
+            "libretro wrapper: recovering from poisoned state mutex after callback panic"
+        );
         poisoned.into_inner()
     });
-    f(&mut guard)
+    let _holder = StateHolderMark::enter(callback_name);
+    Some(f(&mut guard))
 }
 
 fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
@@ -2600,7 +2833,7 @@ fn catch_state_callback<T>(
 }
 
 unsafe extern "C" fn hw_context_reset_trampoline() {
-    with_state(dispatch_hw_context_reset);
+    with_state("hw_context_reset", (), dispatch_hw_context_reset);
 }
 
 fn dispatch_hw_context_reset(state: &mut CoreState) {
@@ -2617,7 +2850,7 @@ fn dispatch_hw_context_reset(state: &mut CoreState) {
 }
 
 unsafe extern "C" fn hw_context_destroy_trampoline() {
-    with_state(|state| {
+    with_state("hw_context_destroy", (), |state| {
         catch_state_callback(state, "hw_context_destroy", (), |state| {
             state.with_core(|core, state| {
                 let mut runtime = Runtime { state };
@@ -2628,7 +2861,7 @@ unsafe extern "C" fn hw_context_destroy_trampoline() {
 }
 
 unsafe extern "C" fn core_options_update_display_trampoline() -> bool {
-    with_state(|state| {
+    with_state("core_options_update_display", false, |state| {
         catch_state_callback(state, "core_options_update_display", false, |state| {
             state.with_core(|core, state| {
                 let mut env = Environment { state };
@@ -2643,7 +2876,7 @@ pub(crate) unsafe extern "C" fn audio_buffer_status_trampoline(
     occupancy: u32,
     underrun_likely: bool,
 ) {
-    with_state(|state| {
+    with_state("audio_buffer_status", (), |state| {
         catch_state_callback(state, "audio_buffer_status", (), |state| {
             let status = AudioBufferStatus::from_raw(active, occupancy, underrun_likely);
             state.with_core(|core, state| {
@@ -2656,7 +2889,7 @@ pub(crate) unsafe extern "C" fn audio_buffer_status_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn audio_callback_trampoline() {
-    with_state(|state| {
+    with_state("audio_callback", (), |state| {
         catch_state_callback(state, "audio_callback", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_audio_callback(core);
@@ -2666,7 +2899,7 @@ pub(crate) unsafe extern "C" fn audio_callback_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn audio_set_state_trampoline(enabled: bool) {
-    with_state(|state| {
+    with_state("audio_callback_state_changed", (), |state| {
         catch_state_callback(state, "audio_callback_state_changed", (), |state| {
             let enabled = AudioCallbackState::from_active(enabled);
             state.with_core(|core, state| {
@@ -2679,7 +2912,7 @@ pub(crate) unsafe extern "C" fn audio_set_state_trampoline(enabled: bool) {
 }
 
 pub(crate) unsafe extern "C" fn frame_time_trampoline(usec: raw::retro_usec_t) {
-    with_state(|state| {
+    with_state("frame_time", (), |state| {
         catch_state_callback(state, "frame_time", (), |state| {
             let time = FrameTime::from_micros(usec);
             state.with_core(|core, state| {
@@ -2695,7 +2928,7 @@ pub(crate) unsafe extern "C" fn keyboard_event_trampoline(
     character: u32,
     key_modifiers: u16,
 ) {
-    with_state(|state| {
+    with_state("keyboard_event", (), |state| {
         catch_state_callback(state, "keyboard_event", (), |state| {
             let event = KeyboardEvent::from_raw(down, keycode, character, key_modifiers);
             state.with_core(|core, state| {
@@ -2712,7 +2945,7 @@ pub(crate) unsafe extern "C" fn proc_address_trampoline(
         return None;
     }
 
-    with_state(|state| {
+    with_state("proc_address", None, |state| {
         catch_state_callback(state, "proc_address", None, |state| {
             // SAFETY: The frontend provides a non-null NUL-terminated symbol
             // name for the immediate duration of this callback.
@@ -2723,7 +2956,7 @@ pub(crate) unsafe extern "C" fn proc_address_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn location_initialized_trampoline() {
-    with_state(|state| {
+    with_state("location_initialized", (), |state| {
         catch_state_callback(state, "location_initialized", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_location_initialized(core);
@@ -2733,7 +2966,7 @@ pub(crate) unsafe extern "C" fn location_initialized_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn location_deinitialized_trampoline() {
-    with_state(|state| {
+    with_state("location_deinitialized", (), |state| {
         catch_state_callback(state, "location_deinitialized", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_location_deinitialized(core);
@@ -2743,7 +2976,7 @@ pub(crate) unsafe extern "C" fn location_deinitialized_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn camera_initialized_trampoline() {
-    with_state(|state| {
+    with_state("camera_initialized", (), |state| {
         catch_state_callback(state, "camera_initialized", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_camera_initialized(core);
@@ -2753,7 +2986,7 @@ pub(crate) unsafe extern "C" fn camera_initialized_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn camera_deinitialized_trampoline() {
-    with_state(|state| {
+    with_state("camera_deinitialized", (), |state| {
         catch_state_callback(state, "camera_deinitialized", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_camera_deinitialized(core);
@@ -2771,7 +3004,7 @@ pub(crate) unsafe extern "C" fn camera_frame_raw_trampoline(
     let Some(frame) = (unsafe { CameraRawFrame::from_raw(buffer, width, height, pitch) }) else {
         return;
     };
-    with_state(|state| {
+    with_state("camera_frame_raw", (), |state| {
         catch_state_callback(state, "camera_frame_raw", (), |state| {
             state.with_core(|core, state| {
                 state.event_handlers.dispatch_camera_raw_frame(core, frame);
@@ -2795,7 +3028,7 @@ pub(crate) unsafe extern "C" fn camera_frame_opengl_texture_trampoline(
         texture_target: CameraTextureTarget::new(texture_target),
         affine: transform,
     };
-    with_state(|state| {
+    with_state("camera_frame_texture", (), |state| {
         catch_state_callback(state, "camera_frame_texture", (), |state| {
             state.with_core(|core, state| {
                 state
@@ -2807,7 +3040,7 @@ pub(crate) unsafe extern "C" fn camera_frame_opengl_texture_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn disk_set_eject_state_trampoline(ejected: bool) -> bool {
-    with_state(|state| {
+    with_state("disk_set_tray_state", false, |state| {
         catch_state_callback(state, "disk_set_tray_state", false, |state| {
             state
                 .with_core(|core, _| core.disk_set_tray_state(DiskTrayState::from_ejected(ejected)))
@@ -2816,7 +3049,7 @@ pub(crate) unsafe extern "C" fn disk_set_eject_state_trampoline(ejected: bool) -
 }
 
 pub(crate) unsafe extern "C" fn disk_get_eject_state_trampoline() -> bool {
-    with_state(|state| {
+    with_state("disk_tray_state", false, |state| {
         catch_state_callback(state, "disk_tray_state", false, |state| {
             state.with_core(|core, _| core.disk_tray_state().is_ejected())
         })
@@ -2824,7 +3057,7 @@ pub(crate) unsafe extern "C" fn disk_get_eject_state_trampoline() -> bool {
 }
 
 pub(crate) unsafe extern "C" fn disk_get_image_index_trampoline() -> u32 {
-    with_state(|state| {
+    with_state("disk_image_index", 0, |state| {
         catch_state_callback(state, "disk_image_index", 0, |state| {
             state.with_core(|core, _| core.disk_image_index().as_raw())
         })
@@ -2832,7 +3065,7 @@ pub(crate) unsafe extern "C" fn disk_get_image_index_trampoline() -> u32 {
 }
 
 pub(crate) unsafe extern "C" fn disk_set_image_index_trampoline(index: u32) -> bool {
-    with_state(|state| {
+    with_state("disk_set_image_index", false, |state| {
         catch_state_callback(state, "disk_set_image_index", false, |state| {
             state.with_core(|core, _| core.disk_set_image_index(DiskIndex::new(index)))
         })
@@ -2840,7 +3073,7 @@ pub(crate) unsafe extern "C" fn disk_set_image_index_trampoline(index: u32) -> b
 }
 
 pub(crate) unsafe extern "C" fn disk_get_num_images_trampoline() -> u32 {
-    with_state(|state| {
+    with_state("disk_image_count", 0, |state| {
         catch_state_callback(state, "disk_image_count", 0, |state| {
             state.with_core(|core, _| core.disk_image_count())
         })
@@ -2851,7 +3084,7 @@ pub(crate) unsafe extern "C" fn disk_replace_image_index_trampoline(
     index: u32,
     info: *const RawGameInfo,
 ) -> bool {
-    with_state(|state| {
+    with_state("disk_replace_image_index", false, |state| {
         catch_state_callback(state, "disk_replace_image_index", false, |state| {
             let game = unsafe { GameInfo::from_raw(info) };
             state.with_core(|core, _| core.disk_replace_image_index(DiskIndex::new(index), game))
@@ -2860,7 +3093,7 @@ pub(crate) unsafe extern "C" fn disk_replace_image_index_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn disk_add_image_index_trampoline() -> bool {
-    with_state(|state| {
+    with_state("disk_add_image_index", false, |state| {
         catch_state_callback(state, "disk_add_image_index", false, |state| {
             state.with_core(|core, _| core.disk_add_image_index())
         })
@@ -2875,7 +3108,7 @@ pub(crate) unsafe extern "C" fn disk_set_initial_image_trampoline(
         return false;
     }
 
-    with_state(|state| {
+    with_state("disk_set_initial_image", false, |state| {
         catch_state_callback(state, "disk_set_initial_image", false, |state| {
             let path = unsafe { CStr::from_ptr(path) };
             state.with_core(|core, _| core.disk_set_initial_image(DiskIndex::new(index), path))
@@ -2888,7 +3121,7 @@ pub(crate) unsafe extern "C" fn disk_get_image_path_trampoline(
     out: *mut c_char,
     len: usize,
 ) -> bool {
-    with_state(|state| {
+    with_state("disk_image_path", false, |state| {
         catch_state_callback(state, "disk_image_path", false, |state| {
             let value = state.with_core(|core, _| core.disk_image_path(DiskIndex::new(index)));
             disk::write_frontend_string(value, out, len)
@@ -2901,7 +3134,7 @@ pub(crate) unsafe extern "C" fn disk_get_image_label_trampoline(
     out: *mut c_char,
     len: usize,
 ) -> bool {
-    with_state(|state| {
+    with_state("disk_image_label", false, |state| {
         catch_state_callback(state, "disk_image_label", false, |state| {
             let value = state.with_core(|core, _| core.disk_image_label(DiskIndex::new(index)));
             disk::write_frontend_string(value, out, len)
@@ -2920,7 +3153,7 @@ pub(crate) unsafe extern "C" fn netpacket_start_trampoline(
         return;
     };
 
-    with_state(|state| {
+    with_state("netpacket_start", (), |state| {
         catch_state_callback(state, "netpacket_start", (), |state| {
             state.with_core(|core, _| core.netpacket_start(session));
         });
@@ -2936,7 +3169,7 @@ pub(crate) unsafe extern "C" fn netpacket_receive_trampoline(
         return;
     }
 
-    with_state(|state| {
+    with_state("netpacket_receive", (), |state| {
         catch_state_callback(state, "netpacket_receive", (), |state| {
             let data = if len == 0 {
                 &[]
@@ -2954,7 +3187,7 @@ pub(crate) unsafe extern "C" fn netpacket_receive_trampoline(
 }
 
 pub(crate) unsafe extern "C" fn netpacket_stop_trampoline() {
-    with_state(|state| {
+    with_state("netpacket_stop", (), |state| {
         catch_state_callback(state, "netpacket_stop", (), |state| {
             state.with_core(|core, _| core.netpacket_stop());
         });
@@ -2962,7 +3195,7 @@ pub(crate) unsafe extern "C" fn netpacket_stop_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn netpacket_poll_trampoline() {
-    with_state(|state| {
+    with_state("netpacket_poll", (), |state| {
         catch_state_callback(state, "netpacket_poll", (), |state| {
             state.with_core(|core, _| core.netpacket_poll());
         });
@@ -2970,7 +3203,7 @@ pub(crate) unsafe extern "C" fn netpacket_poll_trampoline() {
 }
 
 pub(crate) unsafe extern "C" fn netpacket_connected_trampoline(client_id: u16) -> bool {
-    with_state(|state| {
+    with_state("netpacket_connected", false, |state| {
         catch_state_callback(state, "netpacket_connected", false, |state| {
             state.with_core(|core, _| core.netpacket_connected(NetplayClientId::new(client_id)))
         })
@@ -2978,7 +3211,7 @@ pub(crate) unsafe extern "C" fn netpacket_connected_trampoline(client_id: u16) -
 }
 
 pub(crate) unsafe extern "C" fn netpacket_disconnected_trampoline(client_id: u16) {
-    with_state(|state| {
+    with_state("netpacket_disconnected", (), |state| {
         catch_state_callback(state, "netpacket_disconnected", (), |state| {
             state.with_core(|core, _| {
                 core.netpacket_disconnected(NetplayClientId::new(client_id));
@@ -2993,6 +3226,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::MutexGuard;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct CapturedContentOverride {
@@ -4855,6 +5089,11 @@ mod tests {
             .expect("lifecycle count mutex poisoned")
     }
 
+    /// Locks the wrapper state from the test thread, outside any callback.
+    fn with_test_state<T>(f: impl FnOnce(&mut CoreState) -> T) -> T {
+        enter_state("test", f).expect("tests enter the wrapper state from outside any callback")
+    }
+
     fn serial_test_guard() -> MutexGuard<'static, ()> {
         TEST_SERIAL_GUARD
             .get_or_init(|| Mutex::new(()))
@@ -4863,7 +5102,7 @@ mod tests {
     }
 
     fn install_global_test_core(core: impl Core) {
-        with_state(|state| {
+        with_test_state(|state| {
             state.reset_frontend_state();
             let bundle = create_core(core);
             state.event_handlers = bundle.event_handlers;
@@ -4872,7 +5111,7 @@ mod tests {
     }
 
     fn clear_global_test_core() {
-        with_state(|state| {
+        with_test_state(|state| {
             state.reset_frontend_state();
             state.core = None;
         });
@@ -6998,7 +7237,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(core_options_env);
             let mut env = Environment { state };
             assert!(env.set_core_options_update_display_callback());
@@ -7642,7 +7881,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.audio_callback_available());
@@ -7681,7 +7920,7 @@ mod tests {
             ]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.clear_audio_callback());
@@ -7730,7 +7969,7 @@ mod tests {
             ]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.set_audio_buffer_status_callback(false));
@@ -7773,7 +8012,7 @@ mod tests {
             vec![FrameTime::from_micros(17_000), FrameTime::from_micros(-1)]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.clear_frame_time_callback());
@@ -7847,7 +8086,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.set_proc_address_callback());
@@ -7887,7 +8126,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(
@@ -7932,7 +8171,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             let interface = env
@@ -8029,7 +8268,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.set_disk_control_interface());
@@ -8126,7 +8365,7 @@ mod tests {
             ]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.clear_disk_control_interface());
@@ -8157,7 +8396,7 @@ mod tests {
             calls: Arc::clone(&calls),
         });
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.set_netpacket_interface(Some("proto\0v1")));
@@ -8236,7 +8475,7 @@ mod tests {
             ]
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.callbacks.environment = Some(frontend_services_env);
             let mut env = Environment { state };
             assert!(env.clear_netpacket_interface());
@@ -8805,7 +9044,7 @@ mod tests {
         captured.accept_any_context = true;
         drop(captured);
 
-        let callbacks = with_state(|state| {
+        let callbacks = with_test_state(|state| {
             state.reset_frontend_state();
             state.core = Some(Box::new(LifecycleRecordingCore));
             state.callbacks.environment = Some(capture_hw_render_env);
@@ -8839,7 +9078,7 @@ mod tests {
             }
         );
 
-        with_state(|state| {
+        with_test_state(|state| {
             state.reset_frontend_state();
             state.core = None;
         });
@@ -9016,6 +9255,794 @@ mod tests {
         __private::retro_reset();
 
         assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn same_thread_nested_callback_is_skipped_instead_of_deadlocking() {
+        let _guard = serial_test_guard();
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        install_global_test_core(RunPanicThenResetCore {
+            reset_calls: Arc::clone(&reset_calls),
+        });
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let nested_entry = std::thread::spawn(move || {
+            let results = with_test_state(|_| {
+                __private::retro_reset();
+                let region = __private::retro_get_region();
+                let serialize_size = __private::retro_serialize_size();
+                (region, serialize_size)
+            });
+            let holder_after = STATE_HOLDER.get();
+            sender
+                .send((results, holder_after))
+                .expect("test receiver should be alive");
+        });
+
+        let ((region, serialize_size), holder_after) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                eprintln!("a nested same-thread callback deadlocked on the wrapper state");
+                std::process::abort();
+            });
+        nested_entry
+            .join()
+            .expect("nested entry thread should not panic");
+
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(region, Region::Ntsc.as_raw());
+        assert_eq!(serialize_size, 0);
+        assert_eq!(holder_after, None);
+
+        __private::retro_reset();
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn callback_from_another_thread_waits_for_the_state_lock() {
+        let _guard = serial_test_guard();
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        install_global_test_core(RunPanicThenResetCore {
+            reset_calls: Arc::clone(&reset_calls),
+        });
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let other_thread = with_test_state(|_| {
+            let other_thread = std::thread::spawn(move || {
+                __private::retro_reset();
+                sender.send(()).expect("test receiver should be alive");
+            });
+            assert!(
+                receiver.recv_timeout(Duration::from_millis(100)).is_err(),
+                "a callback from another thread must wait while the state is held"
+            );
+            other_thread
+        });
+
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the waiting callback should run once the state is released");
+        other_thread.join().expect("other thread should not panic");
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
+
+        clear_global_test_core();
+    }
+
+    /// What the mock frontend does inside `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`
+    /// besides querying the AV info.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum FrontendAvChange {
+        /// Destroys and resets the hardware context inside the call, as
+        /// RetroArch does when it reinitialises video.
+        #[default]
+        ReinitialiseContextInside,
+        /// Resizes in place and keeps the context.
+        KeepContext,
+        /// Keeps the context during the call and reinitialises it before the
+        /// next frame; the test plays that part with
+        /// `reinitialise_context_between_frames`.
+        ReinitialiseContextNextFrame,
+        /// Reinitialises inside the call, then unloads the content.
+        ReinitialiseThenUnloadGame,
+        /// Reinitialises inside the call, then deinitialises the core.
+        ReinitialiseThenDeinit,
+    }
+
+    /// A frontend that applies `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`
+    /// synchronously, inside the environment call, in the way `change` says.
+    #[derive(Default)]
+    struct SynchronousAvFrontend {
+        hw_render: Option<RawHwRenderCallback>,
+        accepts_system_av_info: bool,
+        change: FrontendAvChange,
+        system_av_info_calls: Vec<SystemAvInfo>,
+        av_info_read_during_change: Vec<SystemAvInfo>,
+    }
+
+    fn reinitialise_context(hw_render: RawHwRenderCallback) {
+        unsafe {
+            hw_render
+                .context_destroy
+                .expect("context_destroy should be registered")();
+            hw_render
+                .context_reset
+                .expect("context_reset should be registered")();
+        }
+    }
+
+    /// Plays a frontend that reinitialises the context between two frames.
+    fn reinitialise_context_between_frames() {
+        let hw_render = synchronous_av_frontend()
+            .hw_render
+            .expect("the test negotiates hardware rendering first");
+        reinitialise_context(hw_render);
+    }
+
+    static SYNCHRONOUS_AV_FRONTEND: OnceLock<Mutex<SynchronousAvFrontend>> = OnceLock::new();
+
+    fn synchronous_av_frontend() -> MutexGuard<'static, SynchronousAvFrontend> {
+        SYNCHRONOUS_AV_FRONTEND
+            .get_or_init(|| Mutex::new(SynchronousAvFrontend::default()))
+            .lock()
+            .expect("synchronous AV frontend mutex poisoned")
+    }
+
+    unsafe extern "C" fn synchronous_av_frontend_env(command: u32, data: *mut c_void) -> bool {
+        match command {
+            RETRO_ENVIRONMENT_SET_HW_RENDER => {
+                let callback = unsafe { *data.cast::<RawHwRenderCallback>() };
+                synchronous_av_frontend().hw_render = Some(callback);
+                true
+            }
+            raw::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO => {
+                let info =
+                    SystemAvInfo::from_raw(unsafe { *data.cast::<raw::retro_system_av_info>() });
+                // Release the mock's own lock before calling back into the core.
+                let (hw_render, accepts, change) = {
+                    let mut frontend = synchronous_av_frontend();
+                    frontend.system_av_info_calls.push(info);
+                    (
+                        frontend
+                            .hw_render
+                            .expect("the test negotiates hardware rendering first"),
+                        frontend.accepts_system_av_info,
+                        frontend.change,
+                    )
+                };
+                if !matches!(
+                    change,
+                    FrontendAvChange::KeepContext | FrontendAvChange::ReinitialiseContextNextFrame
+                ) {
+                    reinitialise_context(hw_render);
+                }
+                let mut read_back = raw::retro_system_av_info::default();
+                __private::retro_get_system_av_info(&mut read_back);
+                synchronous_av_frontend()
+                    .av_info_read_during_change
+                    .push(SystemAvInfo::from_raw(read_back));
+                match change {
+                    FrontendAvChange::ReinitialiseThenUnloadGame => __private::retro_unload_game(),
+                    FrontendAvChange::ReinitialiseThenDeinit => __private::retro_deinit(),
+                    _ => {}
+                }
+                accepts
+            }
+            _ => false,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum AvChangeEvent {
+        Run,
+        SynchronousAnswer(bool),
+        ContextDestroy,
+        ContextReset { creating_glow_context_allowed: bool },
+        AvInfo,
+        Response(SystemAvInfoResponse),
+    }
+
+    /// Records every callback with the instance it reached, so a test can
+    /// tell that no second core was built while the first was borrowed.
+    struct AvChangeCore {
+        instance: usize,
+        events: Arc<Mutex<Vec<(usize, AvChangeEvent)>>>,
+        current: SystemAvInfo,
+        requests_in_run: Vec<SystemAvInfo>,
+        request_in_context_reset: Option<SystemAvInfo>,
+        sends_synchronously: bool,
+        panics_in_run_after_requests: bool,
+        request_in_load_game: Option<SystemAvInfo>,
+        load_game_outcome: LoadGameOutcome,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum LoadGameOutcome {
+        #[default]
+        Loaded,
+        Rejected,
+        Panics,
+    }
+
+    const AV_CHANGE_CORE_INSTANCE: usize = 7;
+
+    impl AvChangeCore {
+        fn new(events: Arc<Mutex<Vec<(usize, AvChangeEvent)>>>) -> Self {
+            Self {
+                instance: AV_CHANGE_CORE_INSTANCE,
+                events,
+                current: fixed_system_av_info(320, 240, 60.0, 48_000.0),
+                requests_in_run: Vec::new(),
+                request_in_context_reset: None,
+                sends_synchronously: false,
+                panics_in_run_after_requests: false,
+                request_in_load_game: None,
+                load_game_outcome: LoadGameOutcome::Loaded,
+            }
+        }
+
+        fn load(&mut self, runtime: &mut Runtime<'_>) -> bool {
+            if let Some(info) = self.request_in_load_game {
+                runtime.request_system_av_info(info);
+            }
+            match self.load_game_outcome {
+                LoadGameOutcome::Loaded => true,
+                LoadGameOutcome::Rejected => false,
+                LoadGameOutcome::Panics => panic!("intentional load game panic"),
+            }
+        }
+
+        fn record(&self, event: AvChangeEvent) {
+            self.events
+                .lock()
+                .expect("AV change event mutex poisoned")
+                .push((self.instance, event));
+        }
+    }
+
+    impl Core for AvChangeCore {
+        fn system_info(&self) -> SystemInfo {
+            SystemInfo::new("av-change-core", "0.0.0")
+        }
+
+        fn av_info(&self) -> SystemAvInfo {
+            self.record(AvChangeEvent::AvInfo);
+            self.current
+        }
+
+        fn run(&mut self, runtime: &mut Runtime<'_>) {
+            self.record(AvChangeEvent::Run);
+            for info in std::mem::take(&mut self.requests_in_run) {
+                self.current = info;
+                if self.sends_synchronously {
+                    let accepted = runtime.environment().set_system_av_info(info);
+                    self.record(AvChangeEvent::SynchronousAnswer(accepted));
+                } else {
+                    runtime.request_system_av_info(info);
+                }
+            }
+            if self.panics_in_run_after_requests {
+                panic!("intentional run panic after a request");
+            }
+        }
+
+        fn load_game(&mut self, _game: Option<GameInfo<'_>>, runtime: &mut Runtime<'_>) -> bool {
+            self.load(runtime)
+        }
+
+        fn load_game_special(
+            &mut self,
+            _subsystem: SubsystemId,
+            _games: &[GameInfo<'_>],
+            runtime: &mut Runtime<'_>,
+        ) -> bool {
+            self.load(runtime)
+        }
+
+        fn hw_context_reset(&mut self, runtime: &mut Runtime<'_>) {
+            self.record(AvChangeEvent::ContextReset {
+                creating_glow_context_allowed: runtime.state.creating_glow_context_allowed,
+            });
+            if let Some(info) = self.request_in_context_reset.take() {
+                runtime.request_system_av_info(info);
+            }
+        }
+
+        fn hw_context_destroy(&mut self, _runtime: &mut Runtime<'_>) {
+            self.record(AvChangeEvent::ContextDestroy);
+        }
+
+        fn system_av_info_response(
+            &mut self,
+            response: SystemAvInfoResponse,
+            _runtime: &mut Runtime<'_>,
+        ) {
+            self.record(AvChangeEvent::Response(response));
+        }
+    }
+
+    /// Installs `core` behind the synchronous frontend with hardware rendering
+    /// negotiated, and returns the core's event log.
+    fn install_av_change_core(
+        accepts_system_av_info: bool,
+        configure: impl FnOnce(&mut AvChangeCore),
+    ) -> Arc<Mutex<Vec<(usize, AvChangeEvent)>>> {
+        *synchronous_av_frontend() = SynchronousAvFrontend {
+            accepts_system_av_info,
+            ..SynchronousAvFrontend::default()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut core = AvChangeCore::new(Arc::clone(&events));
+        configure(&mut core);
+        install_global_test_core(core);
+        with_test_state(|state| {
+            state.callbacks.environment = Some(synchronous_av_frontend_env);
+            let mut env = Environment { state };
+            assert!(env.set_hw_render(HwRenderConfig {
+                context_type: HwContextType::OpenGlEs2,
+                ..HwRenderConfig::default()
+            }));
+        });
+        events
+    }
+
+    /// Runs `retro_run` on its own thread, so nested callbacks arrive on the
+    /// thread that holds the state, and aborts if it does not return:
+    /// a deadlocked thread would keep the state locked for every later test.
+    fn retro_run_or_abort_on_deadlock() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let run = std::thread::spawn(move || {
+            __private::retro_run();
+            sender.send(()).expect("test receiver should be alive");
+        });
+        if receiver.recv_timeout(Duration::from_secs(5)).is_err() {
+            eprintln!("retro_run did not return: a nested frontend callback deadlocked");
+            std::process::abort();
+        }
+        run.join().expect("retro_run thread should not panic");
+    }
+
+    fn take_av_change_events(
+        events: &Arc<Mutex<Vec<(usize, AvChangeEvent)>>>,
+    ) -> Vec<AvChangeEvent> {
+        std::mem::take(&mut *events.lock().expect("AV change event mutex poisoned"))
+            .into_iter()
+            .map(|(instance, event)| {
+                assert_eq!(
+                    instance, AV_CHANGE_CORE_INSTANCE,
+                    "every callback must reach the installed core"
+                );
+                event
+            })
+            .collect()
+    }
+
+    fn larger_av_info() -> SystemAvInfo {
+        fixed_system_av_info(640, 480, 50.0, 44_100.0)
+    }
+
+    #[test]
+    fn requested_system_av_info_is_sent_after_run_and_nested_callbacks_reach_the_core() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::Run,
+                AvChangeEvent::ContextDestroy,
+                AvChangeEvent::ContextReset {
+                    creating_glow_context_allowed: true,
+                },
+                AvChangeEvent::AvInfo,
+                AvChangeEvent::Response(SystemAvInfoResponse {
+                    info: larger_av_info(),
+                    accepted: true,
+                }),
+            ]
+        );
+        let frontend = synchronous_av_frontend();
+        assert_eq!(frontend.system_av_info_calls, vec![larger_av_info()]);
+        assert_eq!(frontend.av_info_read_during_change, vec![larger_av_info()]);
+        drop(frontend);
+        with_test_state(|state| {
+            assert!(!state.creating_glow_context_allowed);
+            assert!(state.requested_system_av_info.is_none());
+            assert!(state.core.is_some());
+        });
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn rejected_system_av_info_request_reports_not_accepted() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(false, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+
+        retro_run_or_abort_on_deadlock();
+
+        let delivered = take_av_change_events(&events);
+        assert_eq!(
+            delivered.last(),
+            Some(&AvChangeEvent::Response(SystemAvInfoResponse {
+                info: larger_av_info(),
+                accepted: false,
+            }))
+        );
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|event| matches!(event, AvChangeEvent::Response(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info()]
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn retro_run_without_a_request_sends_no_system_av_info() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |_| {});
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(take_av_change_events(&events), vec![AvChangeEvent::Run]);
+        assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn last_system_av_info_request_in_one_run_wins() {
+        let _guard = serial_test_guard();
+        let first = fixed_system_av_info(400, 300, 60.0, 48_000.0);
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![first, larger_av_info()];
+        });
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info()]
+        );
+        assert_eq!(
+            take_av_change_events(&events).last(),
+            Some(&AvChangeEvent::Response(SystemAvInfoResponse {
+                info: larger_av_info(),
+                accepted: true,
+            }))
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn request_made_during_the_frontend_call_waits_for_the_next_run() {
+        let _guard = serial_test_guard();
+        let follow_up = fixed_system_av_info(800, 600, 60.0, 48_000.0);
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+            core.request_in_context_reset = Some(follow_up);
+        });
+
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info()]
+        );
+        with_test_state(|state| {
+            assert_eq!(state.requested_system_av_info, Some(follow_up));
+        });
+
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info(), follow_up]
+        );
+
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(synchronous_av_frontend().system_av_info_calls.len(), 2);
+        let responses = take_av_change_events(&events)
+            .into_iter()
+            .filter_map(|event| match event {
+                AvChangeEvent::Response(response) => Some(response.info),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(responses, vec![larger_av_info(), follow_up]);
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn unload_game_drops_a_request_that_was_not_sent() {
+        let _guard = serial_test_guard();
+        let _events = install_av_change_core(true, |_| {});
+        with_test_state(|state| {
+            let mut runtime = Runtime { state };
+            runtime.request_system_av_info(larger_av_info());
+        });
+
+        __private::retro_unload_game();
+        retro_run_or_abort_on_deadlock();
+
+        assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn synchronous_set_system_av_info_from_run_skips_nested_callbacks_without_hanging() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+            core.sends_synchronously = true;
+        });
+
+        retro_run_or_abort_on_deadlock();
+
+        // The frontend's destroy, reset and AV info query arrived while run
+        // held the state on the same thread, so the guard skipped them.
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![AvChangeEvent::Run, AvChangeEvent::SynchronousAnswer(true),]
+        );
+        let frontend = synchronous_av_frontend();
+        assert_eq!(frontend.system_av_info_calls, vec![larger_av_info()]);
+        assert_eq!(
+            frontend.av_info_read_during_change,
+            vec![SystemAvInfo::default()]
+        );
+        drop(frontend);
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn panicking_run_drops_its_request() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+            core.panics_in_run_after_requests = true;
+        });
+
+        retro_run_or_abort_on_deadlock();
+        assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+        with_test_state(|state| assert!(state.requested_system_av_info.is_none()));
+
+        with_test_state(|state| {
+            let core = state.core.as_mut().expect("the core survives the panic");
+            let core = (&mut **core as &mut dyn Any)
+                .downcast_mut::<AvChangeCore>()
+                .expect("the installed core is an AvChangeCore");
+            core.panics_in_run_after_requests = false;
+        });
+        retro_run_or_abort_on_deadlock();
+
+        assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![AvChangeEvent::Run, AvChangeEvent::Run]
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn failed_load_drops_its_request() {
+        let _guard = serial_test_guard();
+        for outcome in [LoadGameOutcome::Rejected, LoadGameOutcome::Panics] {
+            for special in [false, true] {
+                let _events = install_av_change_core(true, |core| {
+                    core.request_in_load_game = Some(larger_av_info());
+                    core.load_game_outcome = outcome;
+                });
+
+                let loaded = if special {
+                    __private::retro_load_game_special(0, ptr::null(), 0)
+                } else {
+                    __private::retro_load_game(ptr::null())
+                };
+
+                assert!(!loaded, "{outcome:?}, special: {special}");
+                with_test_state(|state| {
+                    assert!(
+                        state.requested_system_av_info.is_none(),
+                        "{outcome:?}, special: {special}"
+                    );
+                });
+                retro_run_or_abort_on_deadlock();
+                assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+
+                clear_global_test_core();
+            }
+        }
+    }
+
+    #[test]
+    fn successful_load_keeps_its_request_for_the_first_run() {
+        let _guard = serial_test_guard();
+        let _events = install_av_change_core(true, |core| {
+            core.request_in_load_game = Some(larger_av_info());
+        });
+
+        assert!(__private::retro_load_game(ptr::null()));
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info()]
+        );
+
+        clear_global_test_core();
+    }
+
+    static AV_CHANGE_FACTORY_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counting_av_change_factory() -> CoreBundle {
+        AV_CHANGE_FACTORY_BUILDS.fetch_add(1, Ordering::SeqCst);
+        create_core(AvChangeCore::new(Arc::new(Mutex::new(Vec::new()))))
+    }
+
+    #[test]
+    fn deinit_during_the_frontend_call_drops_the_response_without_building_a_core() {
+        let _guard = serial_test_guard();
+        __private::set_factory(counting_av_change_factory);
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+        synchronous_av_frontend().change = FrontendAvChange::ReinitialiseThenDeinit;
+        let builds_before = AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst);
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst),
+            builds_before
+        );
+        let delivered = take_av_change_events(&events);
+        assert!(
+            !delivered
+                .iter()
+                .any(|event| matches!(event, AvChangeEvent::Response(_))),
+            "{delivered:?}"
+        );
+        with_test_state(|state| assert!(state.core.is_none()));
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn unload_during_the_frontend_call_drops_the_response() {
+        let _guard = serial_test_guard();
+        __private::set_factory(counting_av_change_factory);
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+        synchronous_av_frontend().change = FrontendAvChange::ReinitialiseThenUnloadGame;
+        let builds_before = AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst);
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            AV_CHANGE_FACTORY_BUILDS.load(Ordering::SeqCst),
+            builds_before
+        );
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::Run,
+                AvChangeEvent::ContextDestroy,
+                AvChangeEvent::ContextReset {
+                    creating_glow_context_allowed: true,
+                },
+                AvChangeEvent::AvInfo,
+            ]
+        );
+        with_test_state(|state| assert!(state.core.is_some()));
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn panic_out_of_the_state_clears_the_holder_and_recovers_the_lock() {
+        let _guard = serial_test_guard();
+        install_global_test_core(LifecycleRecordingCore);
+
+        let unwound = catch_unwind(|| {
+            with_test_state(|_| panic!("intentional panic while holding the wrapper state"))
+        });
+        assert!(unwound.is_err());
+        assert_eq!(STATE_HOLDER.get(), None);
+
+        // The next entry on the same thread runs on the recovered lock
+        // instead of being skipped as nested.
+        assert_eq!(
+            enter_state("test", |state| state.core.is_some()),
+            Some(true)
+        );
+
+        STATE
+            .get()
+            .expect("the state was initialised above")
+            .clear_poison();
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn frontend_that_keeps_the_context_answers_without_destroy_or_reset() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+        synchronous_av_frontend().change = FrontendAvChange::KeepContext;
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::Run,
+                AvChangeEvent::AvInfo,
+                AvChangeEvent::Response(SystemAvInfoResponse {
+                    info: larger_av_info(),
+                    accepted: true,
+                }),
+            ]
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn frontend_that_resets_on_the_next_frame_delivers_the_hooks_after_the_response() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+        synchronous_av_frontend().change = FrontendAvChange::ReinitialiseContextNextFrame;
+
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::Run,
+                AvChangeEvent::AvInfo,
+                AvChangeEvent::Response(SystemAvInfoResponse {
+                    info: larger_av_info(),
+                    accepted: true,
+                }),
+            ]
+        );
+
+        reinitialise_context_between_frames();
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::ContextDestroy,
+                AvChangeEvent::ContextReset {
+                    creating_glow_context_allowed: true,
+                },
+                AvChangeEvent::Run,
+            ]
+        );
+        assert_eq!(synchronous_av_frontend().system_av_info_calls.len(), 1);
 
         clear_global_test_core();
     }

@@ -198,7 +198,7 @@ For details on each interface, see
 | --- | --- |
 | `on_set_environment` | `set_*` (pixel format, descriptors, controller info, variables/options, performance level, support flags, subsystems, memory maps, disk control, AV info hints) |
 | `load_game` | `set_pixel_format`, `set_hw_render_from_candidates`, `set_serialization_quirks` |
-| `run` (via `runtime.environment()`) | `get_variable`, `variables_updated`, `set_message[_ext]`, `set_geometry`, `set_system_av_info`, throttle/fastforward queries, service acquisition |
+| `run` (via `runtime.environment()`) | `get_variable`, `variables_updated`, `set_message[_ext]`, `set_geometry`, throttle/fastforward queries, service acquisition; change the whole AV info with `runtime.request_system_av_info`, which is sent when `run` returns |
 | Any | logger, language, paths, message version, service `is_available` checks |
 
 Some commands work in both phases but mean different things. Setting a

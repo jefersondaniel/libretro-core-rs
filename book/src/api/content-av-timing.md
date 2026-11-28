@@ -135,14 +135,65 @@ fn run(&mut self, runtime: &mut Runtime<'_>) {
 ```
 
 `set_geometry` only adjusts the geometry block; the frontend keeps its
-existing timing. Use `Environment::set_system_av_info` when both geometry
-and timing change at runtime — it replaces the entire `SystemAvInfo` and
-gives the frontend a chance to resynchronize audio and video.
+existing timing. When timing changes, or the frame must grow past the current
+`max_width`/`max_height`, request a whole new `SystemAvInfo` with
+`Runtime::request_system_av_info`:
 
 ```rust,ignore
-let mut env = runtime.environment();
-let _ = env.set_system_av_info(fixed_system_av_info(640, 480, 59.94, 48_000.0));
+fn av_info(&self) -> SystemAvInfo {
+    self.active
+}
+
+fn run(&mut self, runtime: &mut Runtime<'_>) {
+    // The request below is sent only after run returns, so this frame still
+    // goes out under the previous AV info and must fit the previous
+    // max_width/max_height.
+    self.submit_frame(runtime);
+
+    if self.mode_changed {
+        self.mode_changed = false;
+        self.previous = self.active;
+        // av_info reports the new values from now on: the frontend may ask
+        // for them while it applies the change.
+        self.active = fixed_system_av_info(640, 480, 59.94, 48_000.0);
+        runtime.request_system_av_info(self.active);
+    }
+}
+
+fn system_av_info_response(
+    &mut self,
+    response: SystemAvInfoResponse,
+    _runtime: &mut Runtime<'_>,
+) {
+    if !response.accepted {
+        // The frontend kept its previous geometry and timing: go back to them.
+        self.active = self.previous;
+    }
+}
 ```
+
+The request is sent when `run` returns, still inside the same `retro_run`, and
+the answer arrives once in `Core::system_av_info_response` before `retro_run`
+returns. The library makes the call with no state held, so anything the
+frontend calls back during it reaches your core in the frontend's order.
+
+Frontends apply an accepted change differently. Some reinitialise their video
+and audio drivers inside the call, so `hw_context_destroy`, `hw_context_reset`
+and `av_info` arrive before the response (`create_glow_context` works in that
+reset as in any other). Some reset the context later, between frames. Some
+resize in place and never reset the context. The response only tells you the
+frontend's answer: keep GPU setup in `hw_context_reset`, not in the response.
+
+If `run` requests more than once, the last request wins. A request made outside
+`run` (in `load_game`, a context hook, or `system_av_info_response` itself) is
+sent at the end of the next `retro_run`, so one frame sends at most one
+request. A request is dropped without a response when `run` panics, when the
+`load_game` that made it fails, and on `unload_game`.
+
+`Environment::set_system_av_info` still sends the command immediately, but do
+not call it from `run`: the frontend's callbacks would arrive while `run`
+holds the core, so the library skips them, logs an error, and your GPU
+resources are not rebuilt.
 
 Reporting `max_width`/`max_height` larger than any frame you actually submit
 is fine and avoids reallocation when geometry changes inside those bounds.
