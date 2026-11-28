@@ -2578,8 +2578,9 @@ impl CoreState {
             bundle.core
         });
         let mut restore_guard = CoreRestoreGuard::new(self, core);
-        let result = f(restore_guard.core_mut(), self);
-        self.core = Some(restore_guard.into_core());
+        let (core, state) = restore_guard.parts();
+        let result = f(core, state);
+        restore_guard.restore();
         result
     }
 
@@ -2610,48 +2611,46 @@ impl CoreState {
 
 unsafe impl Send for CoreState {}
 
-struct CoreRestoreGuard {
-    state: *mut CoreState,
+/// Holds the core taken out of its slot for one callback and puts it back,
+/// also when the callback unwinds.
+///
+/// The guard owns the only borrow of the state while the core is out, and
+/// lends the core and the state to the callback as two disjoint borrows.
+struct CoreRestoreGuard<'a> {
+    state: &'a mut CoreState,
     core: Option<Box<dyn Core>>,
-    armed: bool,
 }
 
-impl CoreRestoreGuard {
-    fn new(state: &mut CoreState, core: Box<dyn Core>) -> Self {
+impl<'a> CoreRestoreGuard<'a> {
+    fn new(state: &'a mut CoreState, core: Box<dyn Core>) -> Self {
         Self {
             state,
             core: Some(core),
-            armed: true,
         }
     }
 
-    fn core_mut(&mut self) -> &mut dyn Core {
-        self.core
+    fn parts(&mut self) -> (&mut dyn Core, &mut CoreState) {
+        let core = self
+            .core
             .as_deref_mut()
-            .expect("libretro core restore guard always owns a core")
+            .expect("libretro core restore guard always owns a core");
+        (core, &mut *self.state)
     }
 
-    fn into_core(mut self) -> Box<dyn Core> {
-        self.armed = false;
-        self.core
-            .take()
-            .expect("libretro core restore guard always owns a core")
+    /// Puts the core back after the callback returned normally.
+    fn restore(mut self) {
+        self.state.core = self.core.take();
     }
 }
 
-impl Drop for CoreRestoreGuard {
+impl Drop for CoreRestoreGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-
-        if let Some(core) = self.core.take() {
-            // SAFETY: The guard is created from the active `CoreState` stack
-            // borrow and is dropped before that state can go out of scope.
-            let state = unsafe { &mut *self.state };
-            if state.core.is_none() {
-                state.core = Some(core);
-            }
+        // Reached with a core only when the callback unwound: keep a core the
+        // callback may have installed, otherwise put this one back.
+        if let Some(core) = self.core.take()
+            && self.state.core.is_none()
+        {
+            self.state.core = Some(core);
         }
     }
 }
