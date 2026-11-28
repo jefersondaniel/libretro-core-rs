@@ -11,27 +11,29 @@ use std::ffi::CString;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The generation of the session the frontend started last and has not
 /// stopped, or [`NO_ACTIVE_SESSION`].
 ///
 /// Process-wide like the wrapper state: a frontend runs one netplay session
-/// for the loaded core at a time.
-static ACTIVE_SESSION_GENERATION: AtomicU64 = AtomicU64::new(NO_ACTIVE_SESSION);
+/// for the loaded core at a time. Pointer-sized rather than 64-bit, so the
+/// crate builds for 32-bit targets without 64-bit atomics.
+static ACTIVE_SESSION_GENERATION: AtomicUsize = AtomicUsize::new(NO_ACTIVE_SESSION);
 
 /// The last generation handed to a session.
-static LAST_SESSION_GENERATION: AtomicU64 = AtomicU64::new(NO_ACTIVE_SESSION);
+static LAST_SESSION_GENERATION: AtomicUsize = AtomicUsize::new(NO_ACTIVE_SESSION);
 
 /// The generation value that no session carries.
-const NO_ACTIVE_SESSION: u64 = 0;
+const NO_ACTIVE_SESSION: usize = 0;
 
 /// Makes a new session generation the active one and returns it, called when
 /// the frontend starts a session. The previous session, if any, stops being
 /// active.
-pub(crate) fn begin_session() -> u64 {
-    // Starts at 1, so no session carries NO_ACTIVE_SESSION; a u64 counter
-    // does not wrap in practice.
+pub(crate) fn begin_session() -> usize {
+    // Starts at 1, so no session carries NO_ACTIVE_SESSION. Even a 32-bit
+    // counter does not wrap in practice: it takes four billion netplay
+    // session starts in one process.
     let generation = LAST_SESSION_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     ACTIVE_SESSION_GENERATION.store(generation, Ordering::SeqCst);
     generation
@@ -272,7 +274,7 @@ pub(crate) fn dispatch_during_poll<T>(
 #[derive(Clone, Copy, Debug)]
 pub struct NetpacketSession {
     client_id: NetplayClientId,
-    generation: u64,
+    generation: usize,
     send: raw::retro_netpacket_send_t,
     poll_receive: raw::retro_netpacket_poll_receive_t,
 }
@@ -282,7 +284,7 @@ impl NetpacketSession {
     /// no `send` function.
     pub(crate) const fn new(
         client_id: NetplayClientId,
-        generation: u64,
+        generation: usize,
         send: raw::retro_netpacket_send_t,
         poll_receive: raw::retro_netpacket_poll_receive_t,
     ) -> Option<Self> {
