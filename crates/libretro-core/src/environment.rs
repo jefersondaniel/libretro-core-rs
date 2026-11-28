@@ -565,6 +565,18 @@ impl Environment<'_> {
         self.call_env(raw::RETRO_ENVIRONMENT_SHUTDOWN, ptr::null_mut())
     }
 
+    /// Sends `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO` now and returns the
+    /// frontend's answer.
+    ///
+    /// From `Core::run`, use `Runtime::request_system_av_info` instead. Some
+    /// frontends reinitialise video inside this call and call back into the
+    /// core on the same thread (`hw_context_destroy`, `hw_context_reset`,
+    /// `av_info`) before it returns. While `run` is executing, the library
+    /// cannot deliver those callbacks: it skips them, logs an error to stderr
+    /// for each one, and returns their defaults to the frontend, so GPU
+    /// resources are not rebuilt and the frontend may read zeroed AV info.
+    /// The deferred request sends the same command at the end of `retro_run`,
+    /// when those callbacks can reach the core.
     pub fn set_system_av_info(&mut self, info: SystemAvInfo) -> bool {
         let mut info = info.as_raw();
         self.call_env(

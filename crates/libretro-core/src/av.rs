@@ -84,6 +84,21 @@ impl SystemAvInfo {
     }
 }
 
+/// The frontend's answer to a change requested with
+/// `Runtime::request_system_av_info`.
+///
+/// Delivered once to `Core::system_av_info_response`, before the `retro_run`
+/// that sent the request returns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemAvInfoResponse {
+    /// The geometry and timing the core requested.
+    pub info: SystemAvInfo,
+    /// `true` when the frontend accepted the new values. `false` when it
+    /// rejected them or does not support `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`;
+    /// the frontend then keeps its previous geometry and timing.
+    pub accepted: bool,
+}
+
 pub fn game_geometry(width: u32, height: u32) -> GameGeometry {
     bounded_game_geometry(width, height, width, height)
 }

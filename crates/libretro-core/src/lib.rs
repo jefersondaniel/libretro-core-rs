@@ -40,7 +40,7 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 pub use av::{
-    GameGeometry, SystemAvInfo, SystemTiming, bounded_game_geometry,
+    GameGeometry, SystemAvInfo, SystemAvInfoResponse, SystemTiming, bounded_game_geometry,
     exact_audio_frames_per_video_frame, fixed_system_av_info, game_geometry, silent_stereo_frames,
     silent_stereo_frames_for_video_frame, system_av_info,
 };
@@ -994,6 +994,19 @@ pub trait Core: Any + Send + 'static {
     }
     fn hw_context_reset(&mut self, _runtime: &mut Runtime<'_>) {}
     fn hw_context_destroy(&mut self, _runtime: &mut Runtime<'_>) {}
+
+    /// Receives the frontend's answer to `Runtime::request_system_av_info`.
+    ///
+    /// Called once per sent request, at the end of the `retro_run` that sent
+    /// it and after every callback the frontend made while applying it (such
+    /// as `hw_context_destroy` and `hw_context_reset`). A request made from
+    /// here is sent at the end of the next `retro_run`.
+    fn system_av_info_response(
+        &mut self,
+        _response: SystemAvInfoResponse,
+        _runtime: &mut Runtime<'_>,
+    ) {
+    }
 }
 
 /// Typed wrapper around libretro environment commands.
@@ -1781,6 +1794,29 @@ impl<'a> Runtime<'a> {
         self.environment().set_geometry(geometry)
     }
 
+    /// Asks the frontend to adopt new geometry and timing
+    /// (`RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`) at the end of this `retro_run`.
+    ///
+    /// The library sends the request after `Core::run` returns and before
+    /// `retro_run` returns, with no wrapper state held. A frontend may
+    /// reinitialise its video and audio drivers inside that call and call back
+    /// into the core on the same thread: `hw_context_destroy`,
+    /// `hw_context_reset`, `av_info`, and others. Those callbacks reach this
+    /// core normally, in the frontend's order, so `av_info` should already
+    /// report the requested values. The answer then arrives once in
+    /// `Core::system_av_info_response`, still inside the same `retro_run`.
+    ///
+    /// If `run` requests several times, the last request wins. A request made
+    /// outside `run` (in `load_game`, a context hook, or
+    /// `system_av_info_response`) is sent at the end of the next `retro_run`;
+    /// `unload_game` and `deinit` drop a request that was not sent yet.
+    ///
+    /// Use `set_geometry` instead when only the visible size changes within
+    /// the current `max_width` and `max_height`.
+    pub fn request_system_av_info(&mut self, info: SystemAvInfo) {
+        self.state.requested_system_av_info = Some(info);
+    }
+
     pub fn set_message(&mut self, message: impl AsRef<str>, frames: u32) -> bool {
         self.environment().set_message(message, frames)
     }
@@ -2094,14 +2130,21 @@ pub mod __private {
     }
 
     pub fn retro_run() {
-        with_state("retro_run", (), |state| {
+        let system_av_info_request = with_state("retro_run", None, |state| {
             catch_state_callback(state, "retro_run", (), |state| {
                 state.with_core(|core, state| {
                     let mut runtime = Runtime { state };
                     core.run(&mut runtime);
                 });
             });
+            // The core is back in its slot here. Take the request so the
+            // environment call below happens with the state unlocked.
+            state.take_system_av_info_request()
         });
+        // Still inside retro_run, where libretro allows SET_SYSTEM_AV_INFO.
+        if let Some(request) = system_av_info_request {
+            send_system_av_info_request(request);
+        }
     }
 
     pub fn retro_serialize_size() -> usize {
@@ -2204,6 +2247,7 @@ pub mod __private {
             catch_state_callback(state, "retro_unload_game", (), |state| {
                 state.with_core(|core, _| core.unload_game());
             });
+            state.requested_system_av_info = None;
         });
     }
 
@@ -2469,6 +2513,57 @@ struct CoreState {
     hw_render: Option<RawHwRenderCallback>,
     creating_glow_context_allowed: bool,
     hw_render_context_negotiation: Option<raw::retro_hw_render_context_negotiation_interface>,
+    requested_system_av_info: Option<SystemAvInfo>,
+}
+
+/// A system AV info change taken out of the locked state, ready to be sent
+/// to the frontend with no lock held.
+struct SystemAvInfoRequest {
+    environment: raw::retro_environment_t,
+    info: SystemAvInfo,
+}
+
+impl SystemAvInfoRequest {
+    /// Sends `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO` and returns the
+    /// frontend's answer, `false` when there is no environment callback.
+    fn send(&self) -> bool {
+        let Some(environment) = self.environment else {
+            return false;
+        };
+        let mut info = self.info.as_raw();
+        // SAFETY: `environment` comes from the frontend via the libretro ABI,
+        // and `info` outlives the call. No wrapper state is locked here, so
+        // the frontend may call back into the core before this returns.
+        unsafe {
+            environment(
+                raw::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO,
+                (&mut info as *mut raw::retro_system_av_info).cast::<c_void>(),
+            )
+        }
+    }
+}
+
+/// Sends a request taken at the end of `retro_run`, then delivers the answer
+/// to `Core::system_av_info_response`.
+///
+/// Callbacks the frontend makes during the environment call lock the state
+/// themselves and reach the restored core. A request they make stays in the
+/// state for the end of the next `retro_run`, so one `retro_run` sends at
+/// most one request.
+fn send_system_av_info_request(request: SystemAvInfoRequest) {
+    let accepted = request.send();
+    let response = SystemAvInfoResponse {
+        info: request.info,
+        accepted,
+    };
+    with_state("system_av_info_response", (), |state| {
+        catch_state_callback(state, "system_av_info_response", (), |state| {
+            state.with_core(|core, state| {
+                let mut runtime = Runtime { state };
+                core.system_av_info_response(response, &mut runtime);
+            });
+        });
+    });
 }
 
 impl CoreState {
@@ -2499,6 +2594,16 @@ impl CoreState {
         self.hw_render = None;
         self.creating_glow_context_allowed = false;
         self.hw_render_context_negotiation = None;
+        self.requested_system_av_info = None;
+    }
+
+    fn take_system_av_info_request(&mut self) -> Option<SystemAvInfoRequest> {
+        self.requested_system_av_info
+            .take()
+            .map(|info| SystemAvInfoRequest {
+                environment: self.callbacks.environment,
+                info,
+            })
     }
 }
 
@@ -2615,7 +2720,8 @@ fn enter_state<T>(callback_name: &'static str, f: impl FnOnce(&mut CoreState) ->
     if let Some(holder) = STATE_HOLDER.get() {
         eprintln!(
             "libretro wrapper: frontend called {callback_name} while {holder} was still running \
-             on the same thread; skipped {callback_name} to avoid a deadlock"
+             on the same thread; skipped {callback_name} to avoid a deadlock (a core that changes \
+             system AV info from run should use Runtime::request_system_av_info)"
         );
         return None;
     }
@@ -9156,6 +9262,403 @@ mod tests {
             .expect("the waiting callback should run once the state is released");
         other_thread.join().expect("other thread should not panic");
         assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
+
+        clear_global_test_core();
+    }
+
+    /// A frontend that applies `RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO`
+    /// synchronously, as RetroArch does: inside the environment call it
+    /// destroys and resets the hardware context, then queries the AV info.
+    #[derive(Default)]
+    struct SynchronousAvFrontend {
+        hw_render: Option<RawHwRenderCallback>,
+        accepts_system_av_info: bool,
+        system_av_info_calls: Vec<SystemAvInfo>,
+        av_info_read_during_change: Vec<SystemAvInfo>,
+    }
+
+    static SYNCHRONOUS_AV_FRONTEND: OnceLock<Mutex<SynchronousAvFrontend>> = OnceLock::new();
+
+    fn synchronous_av_frontend() -> MutexGuard<'static, SynchronousAvFrontend> {
+        SYNCHRONOUS_AV_FRONTEND
+            .get_or_init(|| Mutex::new(SynchronousAvFrontend::default()))
+            .lock()
+            .expect("synchronous AV frontend mutex poisoned")
+    }
+
+    unsafe extern "C" fn synchronous_av_frontend_env(command: u32, data: *mut c_void) -> bool {
+        match command {
+            RETRO_ENVIRONMENT_SET_HW_RENDER => {
+                let callback = unsafe { *data.cast::<RawHwRenderCallback>() };
+                synchronous_av_frontend().hw_render = Some(callback);
+                true
+            }
+            raw::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO => {
+                let info =
+                    SystemAvInfo::from_raw(unsafe { *data.cast::<raw::retro_system_av_info>() });
+                // Release the mock's own lock before calling back into the core.
+                let (hw_render, accepts) = {
+                    let mut frontend = synchronous_av_frontend();
+                    frontend.system_av_info_calls.push(info);
+                    (
+                        frontend
+                            .hw_render
+                            .expect("the test negotiates hardware rendering first"),
+                        frontend.accepts_system_av_info,
+                    )
+                };
+                unsafe {
+                    hw_render
+                        .context_destroy
+                        .expect("context_destroy should be registered")();
+                    hw_render
+                        .context_reset
+                        .expect("context_reset should be registered")();
+                }
+                let mut read_back = raw::retro_system_av_info::default();
+                __private::retro_get_system_av_info(&mut read_back);
+                synchronous_av_frontend()
+                    .av_info_read_during_change
+                    .push(SystemAvInfo::from_raw(read_back));
+                accepts
+            }
+            _ => false,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum AvChangeEvent {
+        Run,
+        SynchronousAnswer(bool),
+        ContextDestroy,
+        ContextReset { creating_glow_context_allowed: bool },
+        AvInfo,
+        Response(SystemAvInfoResponse),
+    }
+
+    /// Records every callback with the instance it reached, so a test can
+    /// tell that no second core was built while the first was borrowed.
+    struct AvChangeCore {
+        instance: usize,
+        events: Arc<Mutex<Vec<(usize, AvChangeEvent)>>>,
+        current: SystemAvInfo,
+        requests_in_run: Vec<SystemAvInfo>,
+        request_in_context_reset: Option<SystemAvInfo>,
+        sends_synchronously: bool,
+    }
+
+    const AV_CHANGE_CORE_INSTANCE: usize = 7;
+
+    impl AvChangeCore {
+        fn new(events: Arc<Mutex<Vec<(usize, AvChangeEvent)>>>) -> Self {
+            Self {
+                instance: AV_CHANGE_CORE_INSTANCE,
+                events,
+                current: fixed_system_av_info(320, 240, 60.0, 48_000.0),
+                requests_in_run: Vec::new(),
+                request_in_context_reset: None,
+                sends_synchronously: false,
+            }
+        }
+
+        fn record(&self, event: AvChangeEvent) {
+            self.events
+                .lock()
+                .expect("AV change event mutex poisoned")
+                .push((self.instance, event));
+        }
+    }
+
+    impl Core for AvChangeCore {
+        fn system_info(&self) -> SystemInfo {
+            SystemInfo::new("av-change-core", "0.0.0")
+        }
+
+        fn av_info(&self) -> SystemAvInfo {
+            self.record(AvChangeEvent::AvInfo);
+            self.current
+        }
+
+        fn run(&mut self, runtime: &mut Runtime<'_>) {
+            self.record(AvChangeEvent::Run);
+            for info in std::mem::take(&mut self.requests_in_run) {
+                self.current = info;
+                if self.sends_synchronously {
+                    let accepted = runtime.environment().set_system_av_info(info);
+                    self.record(AvChangeEvent::SynchronousAnswer(accepted));
+                } else {
+                    runtime.request_system_av_info(info);
+                }
+            }
+        }
+
+        fn hw_context_reset(&mut self, runtime: &mut Runtime<'_>) {
+            self.record(AvChangeEvent::ContextReset {
+                creating_glow_context_allowed: runtime.state.creating_glow_context_allowed,
+            });
+            if let Some(info) = self.request_in_context_reset.take() {
+                runtime.request_system_av_info(info);
+            }
+        }
+
+        fn hw_context_destroy(&mut self, _runtime: &mut Runtime<'_>) {
+            self.record(AvChangeEvent::ContextDestroy);
+        }
+
+        fn system_av_info_response(
+            &mut self,
+            response: SystemAvInfoResponse,
+            _runtime: &mut Runtime<'_>,
+        ) {
+            self.record(AvChangeEvent::Response(response));
+        }
+    }
+
+    /// Installs `core` behind the synchronous frontend with hardware rendering
+    /// negotiated, and returns the core's event log.
+    fn install_av_change_core(
+        accepts_system_av_info: bool,
+        configure: impl FnOnce(&mut AvChangeCore),
+    ) -> Arc<Mutex<Vec<(usize, AvChangeEvent)>>> {
+        *synchronous_av_frontend() = SynchronousAvFrontend {
+            accepts_system_av_info,
+            ..SynchronousAvFrontend::default()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut core = AvChangeCore::new(Arc::clone(&events));
+        configure(&mut core);
+        install_global_test_core(core);
+        with_test_state(|state| {
+            state.callbacks.environment = Some(synchronous_av_frontend_env);
+            let mut env = Environment { state };
+            assert!(env.set_hw_render(HwRenderConfig {
+                context_type: HwContextType::OpenGlEs2,
+                ..HwRenderConfig::default()
+            }));
+        });
+        events
+    }
+
+    /// Runs `retro_run` on its own thread, so nested callbacks arrive on the
+    /// thread that holds the state, and aborts if it does not return:
+    /// a deadlocked thread would keep the state locked for every later test.
+    fn retro_run_or_abort_on_deadlock() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let run = std::thread::spawn(move || {
+            __private::retro_run();
+            sender.send(()).expect("test receiver should be alive");
+        });
+        if receiver.recv_timeout(Duration::from_secs(5)).is_err() {
+            eprintln!("retro_run did not return: a nested frontend callback deadlocked");
+            std::process::abort();
+        }
+        run.join().expect("retro_run thread should not panic");
+    }
+
+    fn take_av_change_events(
+        events: &Arc<Mutex<Vec<(usize, AvChangeEvent)>>>,
+    ) -> Vec<AvChangeEvent> {
+        std::mem::take(&mut *events.lock().expect("AV change event mutex poisoned"))
+            .into_iter()
+            .map(|(instance, event)| {
+                assert_eq!(
+                    instance, AV_CHANGE_CORE_INSTANCE,
+                    "every callback must reach the installed core"
+                );
+                event
+            })
+            .collect()
+    }
+
+    fn larger_av_info() -> SystemAvInfo {
+        fixed_system_av_info(640, 480, 50.0, 44_100.0)
+    }
+
+    #[test]
+    fn requested_system_av_info_is_sent_after_run_and_nested_callbacks_reach_the_core() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![
+                AvChangeEvent::Run,
+                AvChangeEvent::ContextDestroy,
+                AvChangeEvent::ContextReset {
+                    creating_glow_context_allowed: true,
+                },
+                AvChangeEvent::AvInfo,
+                AvChangeEvent::Response(SystemAvInfoResponse {
+                    info: larger_av_info(),
+                    accepted: true,
+                }),
+            ]
+        );
+        let frontend = synchronous_av_frontend();
+        assert_eq!(frontend.system_av_info_calls, vec![larger_av_info()]);
+        assert_eq!(frontend.av_info_read_during_change, vec![larger_av_info()]);
+        drop(frontend);
+        with_test_state(|state| {
+            assert!(!state.creating_glow_context_allowed);
+            assert!(state.requested_system_av_info.is_none());
+            assert!(state.core.is_some());
+        });
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn rejected_system_av_info_request_reports_not_accepted() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(false, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+        });
+
+        retro_run_or_abort_on_deadlock();
+
+        let delivered = take_av_change_events(&events);
+        assert_eq!(
+            delivered.last(),
+            Some(&AvChangeEvent::Response(SystemAvInfoResponse {
+                info: larger_av_info(),
+                accepted: false,
+            }))
+        );
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|event| matches!(event, AvChangeEvent::Response(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info()]
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn retro_run_without_a_request_sends_no_system_av_info() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |_| {});
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(take_av_change_events(&events), vec![AvChangeEvent::Run]);
+        assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn last_system_av_info_request_in_one_run_wins() {
+        let _guard = serial_test_guard();
+        let first = fixed_system_av_info(400, 300, 60.0, 48_000.0);
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![first, larger_av_info()];
+        });
+
+        retro_run_or_abort_on_deadlock();
+
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info()]
+        );
+        assert_eq!(
+            take_av_change_events(&events).last(),
+            Some(&AvChangeEvent::Response(SystemAvInfoResponse {
+                info: larger_av_info(),
+                accepted: true,
+            }))
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn request_made_during_the_frontend_call_waits_for_the_next_run() {
+        let _guard = serial_test_guard();
+        let follow_up = fixed_system_av_info(800, 600, 60.0, 48_000.0);
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+            core.request_in_context_reset = Some(follow_up);
+        });
+
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info()]
+        );
+        with_test_state(|state| {
+            assert_eq!(state.requested_system_av_info, Some(follow_up));
+        });
+
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(
+            synchronous_av_frontend().system_av_info_calls,
+            vec![larger_av_info(), follow_up]
+        );
+
+        retro_run_or_abort_on_deadlock();
+        assert_eq!(synchronous_av_frontend().system_av_info_calls.len(), 2);
+        let responses = take_av_change_events(&events)
+            .into_iter()
+            .filter_map(|event| match event {
+                AvChangeEvent::Response(response) => Some(response.info),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(responses, vec![larger_av_info(), follow_up]);
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn unload_game_drops_a_request_that_was_not_sent() {
+        let _guard = serial_test_guard();
+        let _events = install_av_change_core(true, |_| {});
+        with_test_state(|state| {
+            let mut runtime = Runtime { state };
+            runtime.request_system_av_info(larger_av_info());
+        });
+
+        __private::retro_unload_game();
+        retro_run_or_abort_on_deadlock();
+
+        assert!(synchronous_av_frontend().system_av_info_calls.is_empty());
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn synchronous_set_system_av_info_from_run_skips_nested_callbacks_without_hanging() {
+        let _guard = serial_test_guard();
+        let events = install_av_change_core(true, |core| {
+            core.requests_in_run = vec![larger_av_info()];
+            core.sends_synchronously = true;
+        });
+
+        retro_run_or_abort_on_deadlock();
+
+        // The frontend's destroy, reset and AV info query arrived while run
+        // held the state on the same thread, so the guard skipped them.
+        assert_eq!(
+            take_av_change_events(&events),
+            vec![AvChangeEvent::Run, AvChangeEvent::SynchronousAnswer(true),]
+        );
+        let frontend = synchronous_av_frontend();
+        assert_eq!(frontend.system_av_info_calls, vec![larger_av_info()]);
+        assert_eq!(
+            frontend.av_info_read_during_change,
+            vec![SystemAvInfo::default()]
+        );
+        drop(frontend);
 
         clear_global_test_core();
     }
