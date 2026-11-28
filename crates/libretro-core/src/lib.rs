@@ -5250,6 +5250,8 @@ mod tests {
             state.reset_frontend_state();
             state.core = None;
         });
+        // The next test starts with no netplay session active.
+        netplay::end_session();
     }
 
     unsafe extern "C" fn capture_input_state(port: u32, device: u32, index: u32, id: u32) -> i16 {

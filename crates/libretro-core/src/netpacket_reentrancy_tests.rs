@@ -32,6 +32,8 @@ enum Trace {
     Holder(Option<&'static str>),
     /// The test thread saw `retro_run` return.
     RetroRunReturned,
+    FrontendSetSystemAvInfo,
+    CoreSystemAvInfoResponse(bool),
 }
 
 /// A callback the scripted frontend makes into the core.
@@ -145,6 +147,8 @@ struct ScriptedCore {
     disconnected: fn(&mut ScriptedCore, NetplayClientId),
     unload_game: fn(&mut ScriptedCore),
     deinit: fn(&mut ScriptedCore),
+    /// Asks for a system AV info change at the end of `run`.
+    requests_system_av_info_in_run: bool,
 }
 
 impl Default for ScriptedCore {
@@ -157,6 +161,7 @@ impl Default for ScriptedCore {
             disconnected: |_, _| {},
             unload_game: |_| {},
             deinit: |_| {},
+            requests_system_av_info_in_run: false,
         }
     }
 }
@@ -187,10 +192,21 @@ impl Core for ScriptedCore {
         SystemAvInfo::default()
     }
 
-    fn run(&mut self, _runtime: &mut Runtime<'_>) {
+    fn run(&mut self, runtime: &mut Runtime<'_>) {
         trace(Trace::RunBegan);
         (self.run)(self);
+        if self.requests_system_av_info_in_run {
+            runtime.request_system_av_info(SystemAvInfo::default());
+        }
         trace(Trace::RunEnded);
+    }
+
+    fn system_av_info_response(
+        &mut self,
+        response: SystemAvInfoResponse,
+        _runtime: &mut Runtime<'_>,
+    ) {
+        trace(Trace::CoreSystemAvInfoResponse(response.accepted));
     }
 
     fn netpacket_start(&mut self, session: NetpacketSession) {
@@ -891,6 +907,141 @@ fn a_start_without_a_send_function_leaves_no_session_active() {
     assert!(!first.is_active());
     assert_eq!(frontend().sessions.len(), 1, "the core got no session");
     assert!(!crate::netplay::session_is_active_for_tests());
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_panicking_connected_during_a_poll_rejects_the_player_and_the_poll_goes_on() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+        };
+        core.connected = |_| panic!("intentional netpacket_connected panic");
+    });
+    script_polls([vec![
+        FrontendCall::Connected(9),
+        FrontendCall::Receive(1, b"after"),
+    ]]);
+
+    retro_run_or_abort_on_deadlock();
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreConnected(9),
+            Trace::ConnectedAnswer(9, false),
+            // The target was put back: the next callback reaches the core.
+            Trace::CoreReceived(1, b"after".to_vec()),
+            Trace::PollReturned(true),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_poll_after_a_panicked_receive_still_polls() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.poll();
+            core.poll();
+        };
+        core.receive = |_, packet| {
+            if packet.data == b"panic" {
+                panic!("intentional netpacket_receive panic");
+            }
+        };
+    });
+    script_polls([
+        vec![FrontendCall::Receive(1, b"panic")],
+        vec![FrontendCall::Receive(1, b"after")],
+    ]);
+
+    retro_run_or_abort_on_deadlock();
+
+    // The second poll is not refused as if still inside netpacket_receive.
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendPolled,
+            Trace::CoreReceived(1, b"panic".to_vec()),
+            Trace::PollReturned(true),
+            Trace::FrontendPolled,
+            Trace::CoreReceived(1, b"after".to_vec()),
+            Trace::PollReturned(true),
+            Trace::RunEnded,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+#[test]
+fn a_disconnect_deferred_before_run_panics_is_delivered_before_retro_run_returns() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| {
+            core.send(b"frame");
+            panic!("intentional run panic after a send");
+        }
+    });
+    script_sends([vec![FrontendCall::Disconnected(1)]]);
+
+    retro_run_or_abort_on_deadlock();
+    trace(Trace::RetroRunReturned);
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendSent(b"frame".to_vec()),
+            Trace::CoreDisconnected(1),
+            Trace::RetroRunReturned,
+        ]
+    );
+
+    clear_global_test_core();
+}
+
+unsafe extern "C" fn traced_environment(command: u32, _data: *mut std::ffi::c_void) -> bool {
+    if command == crate::raw::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO {
+        trace(Trace::FrontendSetSystemAvInfo);
+    }
+    false
+}
+
+#[test]
+fn a_deferred_disconnect_is_delivered_before_the_system_av_info_request_is_sent() {
+    let _guard = serial_test_guard();
+    install(|core| {
+        core.run = |core| core.send(b"frame");
+        core.requests_system_av_info_in_run = true;
+    });
+    with_test_state(|state| state.callbacks.environment = Some(traced_environment));
+    script_sends([vec![FrontendCall::Disconnected(1)]]);
+
+    retro_run_or_abort_on_deadlock();
+    trace(Trace::RetroRunReturned);
+
+    assert_eq!(
+        take_trace(),
+        vec![
+            Trace::RunBegan,
+            Trace::FrontendSent(b"frame".to_vec()),
+            Trace::RunEnded,
+            Trace::CoreDisconnected(1),
+            Trace::FrontendSetSystemAvInfo,
+            Trace::CoreSystemAvInfoResponse(false),
+            Trace::RetroRunReturned,
+        ]
+    );
 
     clear_global_test_core();
 }
