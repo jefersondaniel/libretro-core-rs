@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/jefersondaniel/libretro-core-rs/compare/libretro-core-v1.1.0...libretro-core-v2.0.0) (2026-11-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **netplay:** NetpacketSession::poll_receive takes the core that receives the packets: call session.poll_receive(self).
+
+### Bug Fixes
+
+* **netplay:** deliver what the frontend reads during poll_receive and reports during send ([#9](https://github.com/jefersondaniel/libretro-core-rs/issues/9)) ([f98a6b5](https://github.com/jefersondaniel/libretro-core-rs/commit/f98a6b522734e888b171d0df77ff1f329e55ef06))
+
 ## [1.1.0](https://github.com/jefersondaniel/libretro-core-rs/compare/libretro-core-v1.0.0...libretro-core-v1.1.0) (2026-11-28)
 
 
