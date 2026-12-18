@@ -9,13 +9,16 @@ use std::ptr;
 
 use enumflags2::{BitFlags, bitflags};
 
+use crate::display::METADATA_VERSION;
 use crate::{
-    CameraInterface, CameraRequest, ControllerInfo, DiskControlInterfaceVersion, Environment,
-    ExtendedGameInfo, FrameTime, InputDescriptor, InputDescriptorStorage, InputDeviceCapabilities,
-    LedInterface, LocationInterface, LogLevel, MemoryMapDescriptor, MicrophoneInterface,
-    MidiInterface, NetplayClientId, PerfInterface, RumbleInterface, SavestateContext,
-    SensorInterface, SerializationQuirks, SoftwareFramebuffer, SoftwareFramebufferRequest,
-    SubsystemInfo, SystemAvInfo, raw,
+    AudioSampleFormat, AudioSampleFormats, CameraInterface, CameraRequest, ControllerInfo,
+    DiskControlInterfaceVersion, DisplayMetadata, Environment, ExecMemMode, ExecMemRegion,
+    ExecutionPhase, ExtendedGameInfo, FrameTime, HdrMetadata, InputDescriptor,
+    InputDescriptorStorage, InputDeviceCapabilities, LedInterface, LocationInterface, LogLevel,
+    MemoryMapDescriptor, MemoryStatus, MicrophoneInterface, MidiInterface, NetplayClientId,
+    PerfInterface, RumbleInterface, SavestateContext, SensorInterface, SerializationQuirks,
+    SoftwareFramebuffer, SoftwareFramebufferRequest, SubsystemInfo, SystemAvInfo,
+    VideoDecodeInterface, VrControllerPoses, VrFrameState, VrHeadPose, raw,
 };
 
 #[bitflags]
@@ -439,6 +442,7 @@ pub enum Language {
     Galician,
     Norwegian,
     Irish,
+    Thai,
     Unknown(i32),
 }
 
@@ -481,6 +485,7 @@ impl Language {
             33 => Self::Galician,
             34 => Self::Norwegian,
             35 => Self::Irish,
+            36 => Self::Thai,
             other => Self::Unknown(other),
         }
     }
@@ -523,10 +528,15 @@ impl Language {
             Self::Galician => 33,
             Self::Norwegian => 34,
             Self::Irish => 35,
+            Self::Thai => 36,
             Self::Unknown(language) => language,
         }
     }
 }
+
+/// The `retro_exec_mem_alloc` version this crate fills in; the header has no
+/// constant for it.
+const EXEC_MEM_ALLOC_VERSION: u32 = 1;
 
 impl Environment<'_> {
     pub fn set_rotation(&mut self, rotation: VideoRotation) -> bool {
@@ -750,6 +760,85 @@ impl Environment<'_> {
         }
     }
 
+    /// The frontend's HDR presentation (`RETRO_ENVIRONMENT_GET_HDR_METADATA`).
+    pub fn hdr_metadata(&mut self) -> Option<HdrMetadata> {
+        let mut metadata = raw::retro_hdr_metadata {
+            version: METADATA_VERSION,
+            size: size_of::<raw::retro_hdr_metadata>() as u32,
+            ..Default::default()
+        };
+        if self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_HDR_METADATA,
+            (&mut metadata as *mut raw::retro_hdr_metadata).cast::<c_void>(),
+        ) {
+            Some(HdrMetadata::from_raw(&metadata))
+        } else {
+            None
+        }
+    }
+
+    /// The frontend's HDR presentation with what it knows of the display
+    /// (`RETRO_ENVIRONMENT_GET_DISPLAY_METADATA`).
+    pub fn display_metadata(&mut self) -> Option<DisplayMetadata> {
+        let mut metadata = raw::retro_display_metadata {
+            version: METADATA_VERSION,
+            size: size_of::<raw::retro_display_metadata>() as u32,
+            ..Default::default()
+        };
+        if self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_DISPLAY_METADATA,
+            (&mut metadata as *mut raw::retro_display_metadata).cast::<c_void>(),
+        ) {
+            Some(DisplayMetadata::from_raw(&metadata))
+        } else {
+            None
+        }
+    }
+
+    /// Both eyes' poses and fields of view for this frame
+    /// (`RETRO_ENVIRONMENT_GET_VR_FRAME_STATE`). Ask from `run`. `None`
+    /// without a headset session.
+    pub fn vr_frame_state(&mut self) -> Option<VrFrameState> {
+        let mut state = raw::retro_vr_frame_state::default();
+        if self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_VR_FRAME_STATE,
+            (&mut state as *mut raw::retro_vr_frame_state).cast::<c_void>(),
+        ) {
+            Some(VrFrameState::from_raw(&state))
+        } else {
+            None
+        }
+    }
+
+    /// The head's pose for this frame (`RETRO_ENVIRONMENT_GET_VR_HEAD_POSE`).
+    /// Ask from `run`. `None` without a headset session.
+    pub fn vr_head_pose(&mut self) -> Option<VrHeadPose> {
+        let mut pose = raw::retro_vr_head_pose::default();
+        if self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_VR_HEAD_POSE,
+            (&mut pose as *mut raw::retro_vr_head_pose).cast::<c_void>(),
+        ) {
+            Some(VrHeadPose::from_raw(&pose))
+        } else {
+            None
+        }
+    }
+
+    /// The hands' controller poses and joints for this frame
+    /// (`RETRO_ENVIRONMENT_GET_VR_CONTROLLER_POSES`). Ask from `run`. `None`
+    /// without a headset session; both hands `None` when it sees no hands.
+    pub fn vr_controller_poses(&mut self) -> Option<VrControllerPoses> {
+        let mut poses = raw::retro_vr_controller_poses::default();
+        if self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_VR_CONTROLLER_POSES,
+            (&mut poses as *mut raw::retro_vr_controller_poses).cast::<c_void>(),
+        ) {
+            Some(VrControllerPoses::from_raw(&poses))
+        } else {
+            None
+        }
+    }
+
     pub fn target_sample_rate(&mut self) -> Option<AudioSampleRateHz> {
         let mut hz = 0u32;
         if self.call_env(
@@ -781,6 +870,35 @@ impl Environment<'_> {
             (&mut context as *mut i32).cast::<c_void>(),
         ) {
             Some(SavestateContext::from_raw(context))
+        } else {
+            None
+        }
+    }
+
+    /// Registers the callback set with
+    /// `CoreEventConfig::set_savestate_release_callback`
+    /// (`RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME`). The library calls this
+    /// from `retro_set_environment` when that callback is set.
+    pub fn set_savestate_lifetime(&mut self) -> bool {
+        let mut lifetime = raw::retro_savestate_lifetime {
+            version: raw::RETRO_SAVESTATE_LIFETIME_VERSION,
+            release: Some(crate::savestate_release_trampoline),
+        };
+        self.call_env(
+            raw::RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME,
+            (&mut lifetime as *mut raw::retro_savestate_lifetime).cast::<c_void>(),
+        )
+    }
+
+    /// What the frontend does with the state the current `run` produces
+    /// (`RETRO_ENVIRONMENT_GET_EXECUTION_PHASE`).
+    pub fn execution_phase(&mut self) -> Option<ExecutionPhase> {
+        let mut phase = ExecutionPhase::Retained.as_raw();
+        if self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_EXECUTION_PHASE,
+            (&mut phase as *mut i32).cast::<c_void>(),
+        ) {
+            Some(ExecutionPhase::from_raw(phase))
         } else {
             None
         }
@@ -1045,6 +1163,46 @@ impl Environment<'_> {
         )
     }
 
+    /// Asks for float samples (`RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_FLOAT`).
+    ///
+    /// Call once from `Core::load_game`, after any `set_audio_callback`. After
+    /// `true`, send float audio only, through `Runtime::audio_sample_batch_float`
+    /// or `audio_sample_batch_multi_float`, until the game unloads.
+    pub fn negotiate_float_audio(&mut self) -> bool {
+        let mut callback = raw::retro_audio_sample_float_callback::default();
+        let accepted = self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_FLOAT,
+            (&mut callback as *mut raw::retro_audio_sample_float_callback).cast::<c_void>(),
+        ) && callback.batch.is_some();
+        self.state.callbacks.audio_sample_batch_float = callback.batch.filter(|_| accepted);
+        accepted
+    }
+
+    /// Asks for frames of more than two channels
+    /// (`RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_MULTI`).
+    ///
+    /// Call once from `Core::load_game`, after `negotiate_float_audio` when the
+    /// core wants float samples. Returns the formats `Runtime`'s multichannel
+    /// calls take; send only those until the game unloads.
+    pub fn negotiate_multichannel_audio(&mut self) -> Option<AudioSampleFormats> {
+        let mut callback = raw::retro_audio_sample_multi_callback::default();
+        let accepted = self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_MULTI,
+            (&mut callback as *mut raw::retro_audio_sample_multi_callback).cast::<c_void>(),
+        ) && callback.batch_int16.is_some();
+        if !accepted {
+            self.state.callbacks.audio_sample_multi =
+                raw::retro_audio_sample_multi_callback::default();
+            return None;
+        }
+        self.state.callbacks.audio_sample_multi = callback;
+        let mut formats = AudioSampleFormats::from(AudioSampleFormat::Int16);
+        if callback.batch_float.is_some() {
+            formats |= AudioSampleFormat::Float;
+        }
+        Some(formats)
+    }
+
     pub fn set_frame_time_callback(&mut self, reference: FrameTime) -> bool {
         let mut callback = raw::retro_frame_time_callback {
             callback: Some(crate::frame_time_trampoline),
@@ -1233,6 +1391,9 @@ impl Environment<'_> {
         if !self.state.event_handlers.camera_texture_frame.is_empty() {
             interface.frame_opengl_texture = Some(crate::camera_frame_opengl_texture_trampoline);
         }
+        if !self.state.event_handlers.camera_planar_frame.is_empty() {
+            interface.frame_planar = Some(crate::camera_frame_planar_trampoline);
+        }
         if !self.state.event_handlers.camera_initialized.is_empty() {
             interface.initialized = Some(crate::camera_initialized_trampoline);
         }
@@ -1282,6 +1443,25 @@ impl Environment<'_> {
         }
     }
 
+    /// The frontend's H.264 decoder
+    /// (`RETRO_ENVIRONMENT_GET_VIDEO_DECODE_INTERFACE`), at the newest
+    /// version both sides know.
+    pub fn video_decode_interface(&mut self) -> Option<VideoDecodeInterface> {
+        (1..=raw::RETRO_VIDEO_DECODE_INTERFACE_VERSION)
+            .rev()
+            .find_map(|version| {
+                let mut interface = raw::retro_video_decode_interface {
+                    interface_version: version,
+                    ..Default::default()
+                };
+                self.call_env(
+                    raw::RETRO_ENVIRONMENT_GET_VIDEO_DECODE_INTERFACE,
+                    (&mut interface as *mut raw::retro_video_decode_interface).cast::<c_void>(),
+                )
+                .then(|| VideoDecodeInterface::from_raw(interface))
+            })
+    }
+
     pub fn midi_interface_available(&mut self) -> bool {
         self.call_env(raw::RETRO_ENVIRONMENT_GET_MIDI_INTERFACE, ptr::null_mut())
     }
@@ -1296,6 +1476,72 @@ impl Environment<'_> {
         } else {
             None
         }
+    }
+
+    /// Physical memory sizes, to fit large pools to the machine
+    /// (`RETRO_ENVIRONMENT_GET_MEMORY_STATUS`).
+    pub fn memory_status(&mut self) -> Option<MemoryStatus> {
+        let mut status = raw::retro_memory_status::default();
+        if self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_MEMORY_STATUS,
+            (&mut status as *mut raw::retro_memory_status).cast::<c_void>(),
+        ) {
+            Some(MemoryStatus::from_raw(status))
+        } else {
+            None
+        }
+    }
+
+    /// How `alloc_exec_mem` would provide executable memory, without
+    /// allocating any. `None` means the frontend leaves executable memory to
+    /// the core.
+    pub fn exec_mem_mode(&mut self) -> Option<ExecMemMode> {
+        let mut alloc = raw::retro_exec_mem_alloc {
+            version: EXEC_MEM_ALLOC_VERSION,
+            ..Default::default()
+        };
+        if self.call_env(
+            raw::RETRO_ENVIRONMENT_EXEC_MEM_ALLOC,
+            (&mut alloc as *mut raw::retro_exec_mem_alloc).cast::<c_void>(),
+        ) {
+            Some(ExecMemMode::from_raw(alloc.mode))
+        } else {
+            None
+        }
+    }
+
+    /// Allocates `size` bytes of executable memory for generated code
+    /// (`RETRO_ENVIRONMENT_EXEC_MEM_ALLOC`).
+    ///
+    /// Frontends refuse when `exec_mem_mode` is `Unrestricted`: the core then
+    /// allocates its own.
+    pub fn alloc_exec_mem(&mut self, size: usize) -> Option<ExecMemRegion> {
+        if size == 0 {
+            return None;
+        }
+        let mut alloc = raw::retro_exec_mem_alloc {
+            version: EXEC_MEM_ALLOC_VERSION,
+            size,
+            ..Default::default()
+        };
+        if !self.call_env(
+            raw::RETRO_ENVIRONMENT_EXEC_MEM_ALLOC,
+            (&mut alloc as *mut raw::retro_exec_mem_alloc).cast::<c_void>(),
+        ) {
+            return None;
+        }
+        ExecMemRegion::from_raw(&alloc)
+    }
+
+    /// Frees `region` before the game unloads (`RETRO_ENVIRONMENT_EXEC_MEM_FREE`).
+    pub fn free_exec_mem(&mut self, region: ExecMemRegion) -> bool {
+        let mut free = raw::retro_exec_mem_free {
+            rx: region.rx().as_ptr().cast::<c_void>(),
+        };
+        self.call_env(
+            raw::RETRO_ENVIRONMENT_EXEC_MEM_FREE,
+            (&mut free as *mut raw::retro_exec_mem_free).cast::<c_void>(),
+        )
     }
 
     pub fn set_serialization_quirks(
@@ -1375,6 +1621,7 @@ mod tests {
             Language::Galician,
             Language::Norwegian,
             Language::Irish,
+            Language::Thai,
         ];
 
         for language in languages {

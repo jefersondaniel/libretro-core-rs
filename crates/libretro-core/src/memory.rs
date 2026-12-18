@@ -10,8 +10,10 @@ use std::ptr::NonNull;
 use std::slice;
 
 use crate::raw::{
-    RETRO_MEMDESC_ALIGN_2, RETRO_MEMDESC_ALIGN_4, RETRO_MEMDESC_ALIGN_8, RETRO_MEMDESC_BIGENDIAN,
-    RETRO_MEMDESC_CONST, RETRO_MEMDESC_MINSIZE_2, RETRO_MEMDESC_MINSIZE_4, RETRO_MEMDESC_MINSIZE_8,
+    RETRO_EXEC_MEM_MODE_DUAL_MAP, RETRO_EXEC_MEM_MODE_RWX, RETRO_EXEC_MEM_MODE_UNAVAILABLE,
+    RETRO_EXEC_MEM_MODE_UNRESTRICTED, RETRO_EXEC_MEM_MODE_WX_TOGGLE, RETRO_MEMDESC_ALIGN_2,
+    RETRO_MEMDESC_ALIGN_4, RETRO_MEMDESC_ALIGN_8, RETRO_MEMDESC_BIGENDIAN, RETRO_MEMDESC_CONST,
+    RETRO_MEMDESC_MINSIZE_2, RETRO_MEMDESC_MINSIZE_4, RETRO_MEMDESC_MINSIZE_8,
     RETRO_MEMDESC_SAVE_RAM, RETRO_MEMDESC_SYSTEM_RAM, RETRO_MEMDESC_VIDEO_RAM,
     RETRO_MEMORY_ACCESS_READ, RETRO_MEMORY_ACCESS_WRITE, RETRO_MEMORY_MASK, RETRO_MEMORY_ROM,
     RETRO_MEMORY_RTC, RETRO_MEMORY_SAVE_RAM, RETRO_MEMORY_SYSTEM_RAM, RETRO_MEMORY_TYPE_CACHED,
@@ -19,7 +21,8 @@ use crate::raw::{
     RETRO_SERIALIZATION_QUIRK_ENDIAN_DEPENDENT, RETRO_SERIALIZATION_QUIRK_FRONT_VARIABLE_SIZE,
     RETRO_SERIALIZATION_QUIRK_INCOMPLETE, RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE,
     RETRO_SERIALIZATION_QUIRK_PLATFORM_DEPENDENT, RETRO_SERIALIZATION_QUIRK_SINGLE_SESSION,
-    retro_framebuffer, retro_game_info_ext, retro_pixel_format,
+    retro_exec_mem_alloc, retro_framebuffer, retro_game_info_ext, retro_memory_status,
+    retro_pixel_format,
 };
 
 #[bitflags]
@@ -453,6 +456,10 @@ pub enum SavestateContext {
     RunaheadSameInstance,
     RunaheadSameBinary,
     RollbackNetplay,
+    /// A managed save or load of a core whose
+    /// `Environment::set_savestate_lifetime` was accepted: the state stays in
+    /// this core instance and may refer to its resources.
+    SameInstanceManaged,
     Unknown(i32),
 }
 
@@ -463,6 +470,7 @@ impl SavestateContext {
             1 => Self::RunaheadSameInstance,
             2 => Self::RunaheadSameBinary,
             3 => Self::RollbackNetplay,
+            4 => Self::SameInstanceManaged,
             other => Self::Unknown(other),
         }
     }
@@ -473,7 +481,42 @@ impl SavestateContext {
             Self::RunaheadSameInstance => 1,
             Self::RunaheadSameBinary => 2,
             Self::RollbackNetplay => 3,
+            Self::SameInstanceManaged => 4,
             Self::Unknown(context) => context,
+        }
+    }
+}
+
+/// What the frontend does with the state the current `run` produces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExecutionPhase {
+    /// Kept, and run for the first time. A replay of it may still follow.
+    #[default]
+    Retained,
+    /// A retained frame run again with corrected input. Its state replaces the
+    /// first run's; effects the first run emitted should not be emitted again.
+    Replay,
+    /// Always discarded.
+    Speculative,
+    Unknown(i32),
+}
+
+impl ExecutionPhase {
+    pub const fn from_raw(phase: i32) -> Self {
+        match phase {
+            0 => Self::Retained,
+            1 => Self::Replay,
+            2 => Self::Speculative,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub const fn as_raw(self) -> i32 {
+        match self {
+            Self::Retained => 0,
+            Self::Replay => 1,
+            Self::Speculative => 2,
+            Self::Unknown(phase) => phase,
         }
     }
 }
@@ -556,15 +599,145 @@ impl<'a> CoreMemory<'a> {
     }
 }
 
+/// Physical memory sizes in bytes. They are snapshots: size a pool to a
+/// fraction of `free`, never all of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MemoryStatus {
+    /// Memory available to allocate; `None` when the frontend cannot tell.
+    pub free: Option<u64>,
+    /// Memory installed; `None` when the frontend cannot tell.
+    pub total: Option<u64>,
+}
+
+impl MemoryStatus {
+    pub(crate) const fn from_raw(status: retro_memory_status) -> Self {
+        const fn known(bytes: u64) -> Option<u64> {
+            if bytes == 0 { None } else { Some(bytes) }
+        }
+        Self {
+            free: known(status.free),
+            total: known(status.total),
+        }
+    }
+}
+
+/// How the frontend provides executable memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExecMemMode {
+    Unavailable,
+    /// The platform has no restrictions: allocate executable memory yourself.
+    Unrestricted,
+    /// One mapping that is readable, writable, and executable.
+    Rwx,
+    /// One mapping that is writable or executable at a time. The core changes
+    /// its protection before writing or running code.
+    WxToggle,
+    /// Two mappings of the same pages: write through `rw`, run from `rx`.
+    DualMap,
+    Unknown(u32),
+}
+
+impl ExecMemMode {
+    pub const fn from_raw(mode: u32) -> Self {
+        match mode {
+            RETRO_EXEC_MEM_MODE_UNAVAILABLE => Self::Unavailable,
+            RETRO_EXEC_MEM_MODE_UNRESTRICTED => Self::Unrestricted,
+            RETRO_EXEC_MEM_MODE_RWX => Self::Rwx,
+            RETRO_EXEC_MEM_MODE_WX_TOGGLE => Self::WxToggle,
+            RETRO_EXEC_MEM_MODE_DUAL_MAP => Self::DualMap,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub const fn as_raw(self) -> u32 {
+        match self {
+            Self::Unavailable => RETRO_EXEC_MEM_MODE_UNAVAILABLE,
+            Self::Unrestricted => RETRO_EXEC_MEM_MODE_UNRESTRICTED,
+            Self::Rwx => RETRO_EXEC_MEM_MODE_RWX,
+            Self::WxToggle => RETRO_EXEC_MEM_MODE_WX_TOGGLE,
+            Self::DualMap => RETRO_EXEC_MEM_MODE_DUAL_MAP,
+            Self::Unknown(mode) => mode,
+        }
+    }
+}
+
+/// Page-aligned executable memory from `Environment::alloc_exec_mem`.
+///
+/// The frontend frees it when the game unloads, unless
+/// `Environment::free_exec_mem` does so first. Writing and running code
+/// through these pointers takes unsafe code, as with any JIT.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExecMemRegion {
+    rx: NonNull<u8>,
+    rw: NonNull<u8>,
+    size: usize,
+    mode: ExecMemMode,
+}
+
+// SAFETY: A region only names frontend memory. Reading, writing, or running it
+// already takes unsafe code.
+unsafe impl Send for ExecMemRegion {}
+
+impl ExecMemRegion {
+    pub(crate) fn from_raw(alloc: &retro_exec_mem_alloc) -> Option<Self> {
+        Some(Self {
+            rx: NonNull::new(alloc.rx.cast::<u8>())?,
+            rw: NonNull::new(alloc.rw.cast::<u8>())?,
+            size: alloc.size,
+            mode: ExecMemMode::from_raw(alloc.mode),
+        })
+    }
+
+    /// Where code runs from.
+    pub const fn rx(&self) -> NonNull<u8> {
+        self.rx
+    }
+
+    /// Where code is written; the same as `rx` unless the mode is `DualMap`.
+    pub const fn rw(&self) -> NonNull<u8> {
+        self.rw
+    }
+
+    /// Bytes, at least as many as requested.
+    pub const fn size(&self) -> usize {
+        self.size
+    }
+
+    pub const fn mode(&self) -> ExecMemMode {
+        self.mode
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CoreMemory, FramebufferMemoryAccess, FramebufferMemoryAccessFlags, FramebufferMemoryType,
-        FramebufferMemoryTypes, MemoryDescriptorAlignment, MemoryDescriptorFlag,
-        MemoryDescriptorFlags, MemoryDescriptorMinAccessSize, MemoryMapDescriptor, MemoryMapLen,
-        MemoryMapMask, MemoryMapOffset, MemoryRegion, SavestateContext, SerializationQuirk,
+        CoreMemory, ExecMemMode, ExecutionPhase, FramebufferMemoryAccess,
+        FramebufferMemoryAccessFlags, FramebufferMemoryType, FramebufferMemoryTypes,
+        MemoryDescriptorAlignment, MemoryDescriptorFlag, MemoryDescriptorFlags,
+        MemoryDescriptorMinAccessSize, MemoryMapDescriptor, MemoryMapLen, MemoryMapMask,
+        MemoryMapOffset, MemoryRegion, MemoryStatus, SavestateContext, SerializationQuirk,
         SerializationQuirks,
     };
+
+    #[test]
+    fn exec_mem_modes_round_trip_to_libretro_values() {
+        for mode in 0..6 {
+            assert_eq!(ExecMemMode::from_raw(mode).as_raw(), mode);
+        }
+        assert_eq!(ExecMemMode::from_raw(4), ExecMemMode::DualMap);
+        assert_eq!(ExecMemMode::from_raw(5), ExecMemMode::Unknown(5));
+    }
+
+    #[test]
+    fn memory_status_reads_zero_as_unknown() {
+        let status = MemoryStatus::from_raw(crate::raw::retro_memory_status {
+            free: 1 << 30,
+            total: 0,
+        });
+
+        assert_eq!(status.free, Some(1 << 30));
+        assert_eq!(status.total, None);
+    }
 
     #[test]
     fn known_memory_regions_round_trip_to_libretro_ids() {
@@ -621,6 +794,7 @@ mod tests {
             SavestateContext::RunaheadSameInstance,
             SavestateContext::RunaheadSameBinary,
             SavestateContext::RollbackNetplay,
+            SavestateContext::SameInstanceManaged,
         ];
 
         for context in contexts {
@@ -635,6 +809,24 @@ mod tests {
             SavestateContext::Unknown(i32::MAX)
         );
         assert_eq!(SavestateContext::Unknown(99).as_raw(), 99);
+    }
+
+    #[test]
+    fn execution_phases_round_trip_to_libretro_ids() {
+        let phases = [
+            ExecutionPhase::Retained,
+            ExecutionPhase::Replay,
+            ExecutionPhase::Speculative,
+            ExecutionPhase::Unknown(i32::MAX),
+        ];
+
+        for phase in phases {
+            assert_eq!(ExecutionPhase::from_raw(phase.as_raw()), phase);
+        }
+        assert_eq!(
+            ExecutionPhase::Speculative.as_raw(),
+            crate::raw::retro_execution_phase::Speculative as i32
+        );
     }
 
     #[test]

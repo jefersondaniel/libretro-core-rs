@@ -82,6 +82,11 @@ deadzones in your core only when that policy belongs to the game or emulator.
 - Mouse: `mouse_axis` returns relative movement since the last poll.
 - Pointer: `pointer_axis`, `pointer_pressed`, `pointer_count`, and
   `pointer_is_offscreen` represent absolute touch or pen-like input.
+- Touchpad: `touchpad_axis`, `touchpad_pressed`, and `touchpad_count` read a
+  controller's own touchpad, such as a DualShock 4's, apart from the screen.
+  `TouchpadIndex::new(touchpad, finger)` names a finger; a plain `u32` is a
+  finger on the first touchpad. Frontends that can read touchpads report
+  `InputDeviceCapability::Touchpad`.
 - Lightgun: use `LightgunAxis::ScreenX`, `LightgunAxis::ScreenY`,
   `LightgunButton::Trigger`, `LightgunButton::Reload`, and
   `lightgun_is_offscreen`.

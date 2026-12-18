@@ -118,21 +118,27 @@ through serialization quirks (next section).
 
 ## Savestate Context and Quirks
 
-Savestates serve four different scenarios in libretro frontends, and not
-all of them want identical behavior. `Environment::savestate_context()`
-tells the core which scenario is active:
+Savestates serve several scenarios in libretro frontends, and not all of them
+want identical behavior. To tell them apart, implement `serialize_size_for`,
+`serialize_for`, and `unserialize_for` instead of the three methods above.
+They receive the context the frontend reports, or `Normal` when it reports
+none, and default to the context-free methods:
 
 ```rust,ignore
-let mut env = runtime.environment();
-match env.savestate_context() {
-    Some(SavestateContext::RunaheadSameInstance) => self.fast_serialize(),
-    Some(SavestateContext::RollbackNetplay) => self.netplay_serialize(),
-    _ => self.standard_serialize(),
+fn serialize_for(&self, context: SavestateContext, data: &mut [u8]) -> bool {
+    match context {
+        SavestateContext::RunaheadSameInstance => self.fast_serialize(data),
+        SavestateContext::RollbackNetplay => self.netplay_serialize(data),
+        _ => self.standard_serialize(data),
+    }
 }
 ```
 
+Outside these calls, `Environment::savestate_context()` reads the same value.
+
 `SavestateContext` variants: `Normal`, `RunaheadSameInstance`,
-`RunaheadSameBinary`, `RollbackNetplay`, `Unknown(i32)`.
+`RunaheadSameBinary`, `RollbackNetplay`, `SameInstanceManaged`,
+`Unknown(i32)`.
 
 If the core's serialization has limitations, declare them so the frontend
 can avoid scenarios that would corrupt:
@@ -151,6 +157,37 @@ fn on_set_environment(&mut self, env: &mut Environment<'_>) {
 
 The return value of `set_serialization_quirks` is the subset of quirks the
 frontend accepted — useful when negotiating with older frontends.
+
+## Managed Savestates
+
+A core that sets a savestate release callback lets the frontend keep states
+that never leave the core instance. `serialize_size_for`, `serialize_for`, and
+`unserialize_for` receive `SavestateContext::SameInstanceManaged` for them, so
+those states may refer to the core's own resources, such as GPU objects,
+instead of copying them:
+
+```rust,ignore
+fn configure_events(&mut self, events: &mut CoreEventConfig<Self>) {
+    events.set_savestate_release_callback(Self::savestate_released);
+}
+
+fn savestate_released(&mut self, state: &[u8]) {
+    self.free_resources_named_in(state);
+}
+```
+
+The library registers the callback from `retro_set_environment`. Each
+successful managed save is released once, after its last load. The frontend
+releases every managed state before it destroys the hardware context, before
+`unload_game`, and before `deinit`, and keeps at most 16 at a time.
+
+`Environment::execution_phase` tells the current `run` what becomes of the
+state it produces, with or without a release callback:
+
+- `Retained`: kept. The frontend may still replay the frame later.
+- `Replay`: a retained frame run again with corrected input. Its state replaces
+  the first run's; don't emit that frame's effects twice.
+- `Speculative`: discarded.
 
 ## Cheats
 
@@ -212,6 +249,40 @@ Useful `SoftwareFramebuffer` methods:
 
 Always handle the `None` fallback path: not every frontend exposes a
 software framebuffer, and the answer can change between frames.
+
+## Memory Status and Executable Memory
+
+`Environment::memory_status` reports the machine's physical memory, so a
+core can fit a large pool or cache to it instead of to a fixed default.
+`free` and `total` are `None` when the frontend cannot tell. `free` changes
+from moment to moment and may count reclaimable cache: take a fraction of it.
+
+```rust,ignore
+let pool_bytes = env
+    .memory_status()
+    .and_then(|status| status.free)
+    .map_or(DEFAULT_POOL_BYTES, |free| (free / 4).min(MAX_POOL_BYTES));
+```
+
+On platforms that restrict executable memory, a JIT asks the frontend for it.
+Probe first with `exec_mem_mode`, which allocates nothing:
+
+```rust,ignore
+match env.exec_mem_mode() {
+    None | Some(ExecMemMode::Unrestricted) => self.allocate_own_code_cache(),
+    Some(ExecMemMode::Unavailable) => self.use_interpreter(),
+    Some(_) => {
+        let region = env.alloc_exec_mem(CODE_CACHE_BYTES);
+        self.use_code_cache(region);
+    }
+}
+```
+
+An `ExecMemRegion` holds an `rx` pointer to run code from and an `rw` pointer
+to write it through. They differ only in `ExecMemMode::DualMap`; in
+`WxToggle` mode the core switches the pages' protection itself. The frontend
+frees every region when the game unloads, and `free_exec_mem` frees one
+sooner.
 
 ## Reference
 

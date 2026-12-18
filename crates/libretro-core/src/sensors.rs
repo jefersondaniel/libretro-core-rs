@@ -19,15 +19,54 @@ pub enum SensorAction {
 }
 
 impl SensorAction {
-    pub(crate) const fn as_raw(self) -> raw::retro_sensor_action {
-        match self {
+    pub(crate) const fn as_raw(self) -> u32 {
+        let action = match self {
             Self::Enable(Sensor::Accelerometer) => raw::retro_sensor_action::AccelerometerEnable,
             Self::Disable(Sensor::Accelerometer) => raw::retro_sensor_action::AccelerometerDisable,
             Self::Enable(Sensor::Gyroscope) => raw::retro_sensor_action::GyroscopeEnable,
             Self::Disable(Sensor::Gyroscope) => raw::retro_sensor_action::GyroscopeDisable,
             Self::Enable(Sensor::Illuminance) => raw::retro_sensor_action::IlluminanceEnable,
             Self::Disable(Sensor::Illuminance) => raw::retro_sensor_action::IlluminanceDisable,
+        };
+        action as u32
+    }
+}
+
+/// A part of a port's controller that has its own sensors.
+///
+/// `LEFT_HAND` is the part held in the left hand: a Wii Remote's Nunchuk, or
+/// the left Joy-Con of a pair held as one controller. Higher indices are left
+/// for controllers with more parts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SensorSubdevice(u32);
+
+impl SensorSubdevice {
+    pub const CONTROLLER: Self = Self(0);
+    pub const LEFT_HAND: Self = Self(1);
+
+    /// Returns `None` when `index` does not fit above `RETRO_SENSOR_INDEX_SHIFT`.
+    pub const fn new(index: u32) -> Option<Self> {
+        if index > u32::MAX >> raw::RETRO_SENSOR_INDEX_SHIFT {
+            return None;
         }
+        Some(Self(index))
+    }
+
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+
+    /// Addresses sensor ID or action `id` on this sub-device.
+    pub const fn encode(self, id: u32) -> u32 {
+        (self.0 << raw::RETRO_SENSOR_INDEX_SHIFT) | id
+    }
+
+    /// Splits an encoded sensor ID or action into its sub-device and base value.
+    pub const fn decode(encoded: u32) -> (Self, u32) {
+        (
+            Self(encoded >> raw::RETRO_SENSOR_INDEX_SHIFT),
+            encoded & raw::RETRO_SENSOR_INDEX_MASK,
+        )
     }
 }
 
@@ -191,15 +230,27 @@ impl SensorInput {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SensorInterface {
     raw: raw::retro_sensor_interface,
+    subdevice: SensorSubdevice,
 }
 
 impl SensorInterface {
     pub(crate) const fn from_raw(raw: raw::retro_sensor_interface) -> Self {
-        Self { raw }
+        Self {
+            raw,
+            subdevice: SensorSubdevice::CONTROLLER,
+        }
     }
 
     pub const fn is_available(self) -> bool {
         self.raw.set_sensor_state.is_some() && self.raw.get_sensor_input.is_some()
+    }
+
+    /// Returns a copy whose calls address `subdevice` instead.
+    ///
+    /// A frontend without that sub-device's sensor refuses to enable it, then
+    /// reads 0 from it.
+    pub const fn subdevice(self, subdevice: SensorSubdevice) -> Self {
+        Self { subdevice, ..self }
     }
 
     pub fn set_state(
@@ -212,7 +263,13 @@ impl SensorInterface {
             return false;
         };
 
-        unsafe { set_sensor_state(port.into().as_raw(), action.as_raw(), rate.into().as_raw()) }
+        unsafe {
+            set_sensor_state(
+                port.into().as_raw(),
+                self.subdevice.encode(action.as_raw()),
+                rate.into().as_raw(),
+            )
+        }
     }
 
     pub fn enable(
@@ -230,7 +287,7 @@ impl SensorInterface {
 
     pub fn input(self, port: impl Into<InputPort>, input: SensorInput) -> Option<f32> {
         self.raw.get_sensor_input.map(|get_sensor_input| unsafe {
-            get_sensor_input(port.into().as_raw(), input.as_raw())
+            get_sensor_input(port.into().as_raw(), self.subdevice.encode(input.as_raw()))
         })
     }
 }
@@ -239,19 +296,37 @@ impl SensorInterface {
 mod tests {
     use super::{
         LocationInterface, LocationIntervalMeters, LocationIntervalMillis, LocationPosition,
-        Sensor, SensorAction, SensorInput, SensorInterface, SensorRateHz,
+        Sensor, SensorAction, SensorInput, SensorInterface, SensorRateHz, SensorSubdevice,
     };
 
     #[test]
     fn sensor_actions_encode_libretro_values() {
         assert_eq!(
             SensorAction::Enable(Sensor::Accelerometer).as_raw(),
-            crate::raw::retro_sensor_action::AccelerometerEnable
+            crate::raw::retro_sensor_action::AccelerometerEnable as u32
         );
         assert_eq!(
             SensorAction::Disable(Sensor::Illuminance).as_raw(),
-            crate::raw::retro_sensor_action::IlluminanceDisable
+            crate::raw::retro_sensor_action::IlluminanceDisable as u32
         );
+    }
+
+    #[test]
+    fn sensor_subdevices_encode_above_the_base_value() {
+        let gyroscope_z = SensorInput::GyroscopeZ.as_raw();
+
+        assert_eq!(SensorSubdevice::CONTROLLER.encode(gyroscope_z), gyroscope_z);
+        assert_eq!(SensorSubdevice::LEFT_HAND.encode(gyroscope_z), 0x105);
+        assert_eq!(
+            SensorSubdevice::decode(0x105),
+            (SensorSubdevice::LEFT_HAND, gyroscope_z)
+        );
+        assert_eq!(
+            SensorSubdevice::new(2).map(SensorSubdevice::as_raw),
+            Some(2)
+        );
+        assert_eq!(SensorSubdevice::new(1 << 24), None);
+        assert_eq!(SensorSubdevice::default(), SensorSubdevice::CONTROLLER);
     }
 
     #[test]

@@ -94,6 +94,18 @@ if let Some(sensors) = env.sensor_interface() {
 which axis to read. Reads return `Option<f32>`; `None` means the sensor is
 not enabled or not available.
 
+A controller made of parts, such as a Wii Remote and its Nunchuk, has sensors
+in each. `sensors.subdevice(SensorSubdevice::LEFT_HAND)` returns a copy that
+addresses the part held in the left hand. Only `enable` tells whether the
+frontend has that part's sensor; a frontend without it reads 0.
+
+```rust,ignore
+let nunchuk = sensors.subdevice(SensorSubdevice::LEFT_HAND);
+if nunchuk.enable(port, Sensor::Accelerometer, SensorRateHz::new(100)) {
+    let nx = nunchuk.input(port, SensorInput::AccelerometerX);
+}
+```
+
 ## Microphone
 
 Microphone access is RAII-wrapped. Open the interface, open a stream, read
@@ -177,9 +189,43 @@ if camera.capabilities().contains(CameraCapability::RawFramebuffer) {
 ```
 
 `CameraRequest::open_gl_texture()` selects texture delivery and pairs with
-the `camera_texture_frame` event. See
+the `camera_texture_frame` event. `CameraRequest::planar()` asks for the
+capture device's own YCbCr planes, which skips the frontend's conversion
+pass, and pairs with the `camera_planar_frame` event. See
 [Input and Events](input-events.md#event-callback-reference) for the
 matching frame-callback shapes.
+
+## Video Decoding
+
+A frontend can lend its H.264 decoder. Each call takes one Annex-B access
+unit and hands out 8-bit 4:2:0 pictures in display order, so a picture can
+come a few calls after its access unit. The library asks for the newest
+interface version first and settles on the newest the frontend knows.
+
+```rust,ignore
+let Some(interface) = env.video_decode_interface() else { return; };
+let Some(mut decoder) = interface.open() else { return; };
+
+match decoder.decode(&access_unit) {
+    Ok(Some(frame)) => self.upload(frame.y, frame.cb, frame.cr),
+    Ok(None) => {} // held back for reordering
+    Err(VideoDecodeError::Busy) => self.retry_later(), // with the same slice
+    Err(_) => self.stop_video(),
+}
+// At the end of the stream:
+while let Ok(Some(frame)) = decoder.drain() {
+    self.upload(frame.y, frame.cb, frame.cr);
+}
+```
+
+A frame borrows the decoder: copy its planes before the next call. From
+version 2, `decode_deferred` leaves the picture where the decoder made it:
+read it back with `frame`, or, from version 3, lease it on the GPU with
+`gpu_frame`. A `VideoDecodeGpuFrame` holds Vulkan or D3D11 handles. Wait on
+`wait` before reading it, signal `done` after the last read, or give it back
+with `abandon`. Finish every lease and drop the decoder before the hardware
+context is destroyed. From version 4, `set_tag` and `tag` match pictures to
+the access units they came from.
 
 ## Performance Counters
 
@@ -293,6 +339,88 @@ what is waiting (the stop included) and returns `false` without polling.
 `unsequenced()`, and `with_flush_hint(true)` sends it and everything queued
 before it at once.
 
+## Link Cables
+
+A frontend can run several consoles in one process and join their link
+ports: cables, infrared, radios and shared networks. It arbitrates emulated
+time and moves payloads; the wire protocol stays in the core. Ask for the
+bus in `load_game` with the core's ports, and attach the ones in use:
+
+```rust,ignore
+const SERIAL: LinkProtocol = LinkProtocol::new(c"example-sio");
+const CLOCK: NonZeroU64 = NonZeroU64::new(4_194_304).unwrap();
+
+fn load_game(&mut self, game: Option<GameInfo<'_>>, runtime: &mut Runtime<'_>) -> bool {
+    let cable = LinkPortInfo {
+        max_ports: NonZeroU8::new(2),
+        ..LinkPortInfo::new(0, SERIAL, CLOCK)
+    };
+    self.link = runtime.environment().link_interface(Some(&[cable]));
+    self.port = self.link.and_then(|link| link.attach(0, SERIAL, CLOCK));
+    // ...
+}
+```
+
+`None` means nothing is plugged in, as in the hidden instance a frontend
+runs for run-ahead.
+
+Each port counts ticks of its own clock, and every `run` covers the same
+whole number of them. In each advance the core publishes where the port
+stands and its promise, the tick before which it will send nothing, and asks
+how far it may run. It never emulates past the grant, never asks past its
+promise or the frame's end, and promises ahead so peers can run:
+
+```rust,ignore
+fn run(&mut self, runtime: &mut Runtime<'_>) {
+    let frame_end = self.tick + TICKS_PER_FRAME;
+    let (Some(link), Some(port)) = (self.link, self.port) else {
+        return self.emulate_until(frame_end);
+    };
+    let mut buffer = [0; LinkInterface::MAX_PAYLOAD];
+    // The first advance comes before anything is emulated.
+    while self.tick < frame_end {
+        let promise = self.tick + SEND_LATENCY;
+        let grant = link.advance(port, LinkTicks {
+            local_tick: self.tick,
+            safe_tick: promise,
+            request_tick: promise.min(frame_end),
+        });
+        while let Ok(Some(message)) = link.recv(port, &mut buffer) {
+            // Applied at its landing tick, not now.
+            self.queue(message.landing_tick, message.payload);
+        }
+        if grant.wakes.contains(LinkWake::Topology) {
+            self.peers = link.peers(port);
+        }
+        self.emulate_until(grant.until.unwrap_or(frame_end).min(frame_end));
+    }
+    // The frame-end publish asks for nothing and returns at once.
+    link.advance(port, LinkTicks {
+        local_tick: frame_end,
+        safe_tick: frame_end + SEND_LATENCY,
+        request_tick: frame_end,
+    });
+}
+```
+
+An instruction finished past the grant counts as stopped at it: pass the
+grant as the next `local_tick`, and carry the rest into the next run. A core
+with more attached ports makes each advance with one `advance_multi` over
+all of them; waiting on one bus, it could not answer consoles waiting on
+another.
+
+`send` stamps a message at or after the promise, for `LinkTarget::Peer` or
+`Broadcast`, with at most `LinkInterface::MAX_PAYLOAD` bytes. Nothing a core
+does on a link may depend on host time. Its savestates hold its link
+driver, and `unserialize` neither resets that driver nor attaches the ports
+again.
+
+`attach`, `detach` and `peers` work in `load_game`, `run`, `reset`,
+`unserialize` and `unload_game`; the other calls in `run` alone. Elsewhere,
+and after `deinit`, each answers as for a port that is not attached and
+reports it on stderr. The wrapper cannot answer `serialize` from inside an
+advance, so the frontend saves a session only at frame edges.
+
 ## Frontend State Queries
 
 These are not "services" in the discovery sense, but they are how cores
@@ -311,6 +439,47 @@ let av = env.audio_video_enable();   // selective frame skip
 
 Use them to choose conservative paths when the frontend is fast-forwarding
 or running on low battery, and to load locale-aware UI strings.
+
+## Calendar Clock
+
+A core that emulates a real-time clock seeds it from the frontend's
+calendar, which need not match the host's: a frontend may offset it or hold
+it fixed.
+
+```rust,ignore
+let clock = env.calendar_time_interface();
+let start = clock.and_then(|clock| clock.start_time());
+self.rtc = start.map_or(UnixTime::EPOCH, |start| start.local());
+```
+
+Read the start time once at load, advance it by emulated time, and keep it in
+savestates, so netplay peers and replays see the same clock. After loading a
+savestate, use the clock stored there. `current_time` is `None` while the
+frontend holds the clock fixed. Read it at load, reset, save-data writes, or
+between frames to correct drift, never on every clock register read.
+`zone` gives the standard offset and, when known, the IANA zone name. The
+interface works on any thread while content is loaded.
+
+## HDR and Display Metadata
+
+`Environment::hdr_metadata` reports how the frontend presents frames. A core
+with HDR output checks `source_formats` before it asks for an HDR pixel
+format, keeps an SDR path for when `set_pixel_format` refuses, and maps its
+normal white to `paper_white_nits`:
+
+```rust,ignore
+let hdr = env.hdr_metadata().unwrap_or_default();
+let use_hdr = hdr.source_formats.contains(HdrSourceFormat::ScrgbRgba16f)
+    && env.set_pixel_format(PixelFormat::ScrgbRgba16f);
+// scRGB 1.0 is 80 nits.
+self.sdr_white = if use_hdr { hdr.paper_white_nits / 80.0 } else { 1.0 };
+```
+
+`Environment::display_metadata` adds what the frontend knows of the display:
+`geometry` (resolution, physical size, refresh range) and `caps` (peak
+luminance, primaries, transfer functions). Unknown values are `None`.
+`hdr` there still describes presentation, not the panel. Query both again
+after the frontend's presentation or settings change.
 
 ## Tutorial Cross-Links
 

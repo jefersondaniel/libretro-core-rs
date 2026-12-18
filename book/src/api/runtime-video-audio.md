@@ -16,8 +16,8 @@ borrow only during the current callback.
 | Job | Examples |
 | --- | --- |
 | Input | `poll_input`, `joypad_pressed`, `joypad_buttons`, `analog_axis`, `mouse_axis`, `pointer_pressed` |
-| Video | `video_refresh_frame_with_audio`, `video_refresh_hw_with_audio`, `video_refresh_dupe_with_audio` |
-| Audio | `audio_sample`, `audio_sample_batch`, combined video/audio helpers |
+| Video | `video_refresh_frame_with_audio`, `video_refresh_hw_with_audio`, `video_refresh_dupe_with_audio`, and a map of the frame's views through `environment()` |
+| Audio | `audio_sample`, `audio_sample_batch`, combined video/audio helpers, and float or multichannel batches after negotiation |
 | Hardware rendering | `current_framebuffer`, `hw_proc_address` through `Runtime::create_glow_context` |
 | Messages and logs | `set_message`, `logger` |
 | Environment | `environment()` for runtime-valid environment commands |
@@ -82,6 +82,93 @@ let _ = runtime.video_refresh_frame_with_audio(
 The software frame slice, dimensions, and pitch must describe the same image.
 Keep the framebuffer in your core state so `run` can update it without
 allocating every frame.
+
+## Video Views and Screens
+
+A core with several screens, or a stereo image, keeps drawing everything into
+its one frame and tells the frontend where each view is. A frontend that
+presents views lays them out itself; any other shows the packed frame. Ask
+every `run`, before drawing, and send the map before the frame:
+
+```rust,ignore
+let mut env = runtime.environment();
+let status = env.video_views_status();
+if status.contains(VideoViewsStatus::Presents) {
+    let views = [
+        VideoView::new(0, 0, 0, 256, 192),
+        VideoView::new(1, 0, 192, 256, 192),
+    ];
+    let screens = [
+        VideoScreen { name: Some(c"Top"), ..Default::default() },
+        VideoScreen { name: Some(c"Bottom"), ..Default::default() },
+    ];
+    let _ = env.set_video_views(&VideoViews {
+        views: &views,
+        screens: Some(&screens),
+        ..Default::default()
+    });
+} else {
+    // Use the core's own layouts. `VideoViews::default()` clears a map.
+}
+```
+
+Rectangles are pixels in the frame, from its top-left as displayed. With
+`VideoViewsStatus::Stereo`, send a `VideoViewEye::Left` and `Right` pair per
+screen. The frontend honours screen names, `show`, `state`, and the
+`NoInput` and `Upright` flags only with `VideoViewsStatus::Screens`; the other
+`VideoScreen` fields are hints. `set_video_views` returns `None` when the map
+is refused, and the packed frame is shown either way.
+
+A screen that is not in the frame, such as a VMU or a bezel layer, carries a
+`VideoScreenImage` instead of views. The frontend copies the image's pixels,
+or the core fills a buffer the frontend lends and hands that back:
+
+```rust,ignore
+if let Some(mut buffer) = env.video_screen_buffer(1, 48, 32, VideoScreenFormat::Xrgb8888) {
+    let pitch = buffer.pitch();
+    if let Some(mut pixels) = buffer.pixels() {
+        self.draw_vmu(&mut pixels, pitch);
+    }
+    self.vmu_serial += 1;
+    let screens = [main, VideoScreen {
+        image: Some(VideoScreenImage::lent(&buffer, self.vmu_serial)),
+        ..Default::default()
+    }];
+    // send the map as above
+}
+```
+
+Change an image's `serial` exactly when its pixels change. Once a map hands a
+lent buffer back and leaves its screen in, the frontend owns the buffer and
+`pixels` returns `None`. Asking for another buffer for the same screen, or
+unloading the content, also ends a lend.
+
+## Headset Poses
+
+With `VideoViewsStatus::Hmd`, a headset session tracks the user's head. The
+frontend samples it once before each `run`, and every query in that `run`
+returns the same sample:
+
+```rust,ignore
+let mut env = runtime.environment();
+if let Some(frame) = env.vr_frame_state() {
+    if frame.events.contains(VrFrameEvent::TargetResized) {
+        // Send the video views again, at the new recommended size.
+    }
+    self.camera.set_eyes(frame.left, frame.right);
+}
+if let Some(hands) = env.vr_controller_poses() {
+    if let Some(aim) = hands.right.and_then(|hand| hand.aim.position) {
+        self.aim_from(aim);
+    }
+}
+```
+
+Poses are in meters, right-handed, Y up, with `[x, y, z, w]` quaternions. A
+pose part, a hand, or a hand's joints are `None` while the frontend has no
+value for them. Render each eye with its own `fov`, which is asymmetric, and
+send `VideoViews` with `reference_space` set to say whether poses start at the
+seated head or at the floor.
 
 ## Hardware Rendering From Runtime
 

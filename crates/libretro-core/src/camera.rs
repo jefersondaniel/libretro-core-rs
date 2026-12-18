@@ -14,6 +14,8 @@ use crate::raw;
 pub enum CameraCapability {
     OpenGlTexture = 1u64 << (raw::retro_camera_buffer::OpenGlTexture as u64),
     RawFramebuffer = 1u64 << (raw::retro_camera_buffer::RawFramebuffer as u64),
+    /// The capture device's own 4:2:0 YCbCr planes, with no conversion pass.
+    Planar = 1u64 << (raw::retro_camera_buffer::Planar as u64),
 }
 
 pub type CameraCapabilities = BitFlags<CameraCapability>;
@@ -58,6 +60,13 @@ impl CameraRequest {
         }
     }
 
+    pub fn planar() -> Self {
+        Self {
+            capabilities: CameraCapabilities::from(CameraCapability::Planar),
+            size: CameraFrameSize::frontend_default(),
+        }
+    }
+
     pub fn with_size(mut self, size: CameraFrameSize) -> Self {
         self.size = size;
         self
@@ -89,6 +98,95 @@ impl<'a> CameraRawFrame<'a> {
             width,
             height,
             pitch_bytes,
+        })
+    }
+}
+
+#[bitflags]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CameraPlanarFlag {
+    /// Luma spans 0..=255 rather than 16..=235.
+    FullRange = raw::RETRO_CAMERA_PLANAR_FULL_RANGE,
+    /// The BT.709 matrix rather than BT.601.
+    Bt709 = raw::RETRO_CAMERA_PLANAR_BT709,
+}
+
+pub type CameraPlanarFlags = BitFlags<CameraPlanarFlag>;
+
+/// One plane of a `CameraPlanarFrame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraPlane<'a> {
+    /// From the plane's first sample through its last.
+    pub data: &'a [u8],
+    /// Bytes from one row's start to the next.
+    pub stride: usize,
+}
+
+/// One 8-bit 4:2:0 YCbCr frame, as the capture device produced it.
+///
+/// Covers NV12, NV21, and I420: each chroma row covers two luma rows, and
+/// horizontally adjacent chroma samples are `chroma_step` bytes apart. NV12
+/// and NV21 interleave Cb and Cr, so their `cb` and `cr` planes overlap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraPlanarFrame<'a> {
+    pub y: CameraPlane<'a>,
+    pub cb: CameraPlane<'a>,
+    pub cr: CameraPlane<'a>,
+    /// 1 for I420; 2 for NV12 and NV21.
+    pub chroma_step: usize,
+    /// In luma pixels.
+    pub width: u32,
+    pub height: u32,
+    /// Clockwise degrees that turn the frame upright: 0, 90, 180, or 270.
+    pub rotation: u32,
+    pub flags: CameraPlanarFlags,
+}
+
+impl<'a> CameraPlanarFrame<'a> {
+    /// `None` for an empty frame, a null plane, or a chroma step other than
+    /// 1 or 2.
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be null or point to a frame whose planes hold `width` by
+    /// `height` luma samples and the matching chroma samples at its strides,
+    /// valid for `'a`.
+    pub(crate) unsafe fn from_raw(frame: *const raw::retro_camera_planar_frame) -> Option<Self> {
+        // SAFETY: Guaranteed by the caller.
+        let frame = unsafe { frame.as_ref() }?;
+        if frame.width == 0 || frame.height == 0 || !matches!(frame.chroma_step, 1 | 2) {
+            return None;
+        }
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        let chroma_width = width.div_ceil(2);
+        let chroma_height = height.div_ceil(2);
+        // Each plane ends at its last sample, not at a full final row, so
+        // NV12's `cr` never reaches past the interleaved plane.
+        let plane = |index: usize, rows: usize, last_row: usize| -> Option<CameraPlane<'a>> {
+            let start = frame.planes[index];
+            if start.is_null() {
+                return None;
+            }
+            let stride = frame.strides[index];
+            let len = stride.checked_mul(rows - 1)?.checked_add(last_row)?;
+            Some(CameraPlane {
+                // SAFETY: The caller guarantees the plane holds these samples.
+                data: unsafe { std::slice::from_raw_parts(start, len) },
+                stride,
+            })
+        };
+        let chroma_row = (chroma_width - 1) * frame.chroma_step + 1;
+        Some(Self {
+            y: plane(0, height, width)?,
+            cb: plane(1, chroma_height, chroma_row)?,
+            cr: plane(2, chroma_height, chroma_row)?,
+            chroma_step: frame.chroma_step,
+            width: frame.width,
+            height: frame.height,
+            rotation: frame.rotation,
+            flags: CameraPlanarFlags::from_bits_truncate(frame.flags),
         })
     }
 }
@@ -167,9 +265,10 @@ impl CameraInterface {
 #[cfg(test)]
 mod tests {
     use super::{
-        CameraCapabilities, CameraCapability, CameraFrameSize, CameraInterface, CameraRequest,
-        CameraTextureId, CameraTextureTarget,
+        CameraCapabilities, CameraCapability, CameraFrameSize, CameraInterface, CameraPlanarFlag,
+        CameraPlanarFrame, CameraRequest, CameraTextureId, CameraTextureTarget,
     };
+    use crate::raw;
 
     #[test]
     fn camera_capabilities_encode_libretro_bits() {
@@ -213,5 +312,41 @@ mod tests {
     fn camera_texture_newtypes_preserve_raw_values() {
         assert_eq!(CameraTextureId::new(7).get(), 7);
         assert_eq!(CameraTextureTarget::new(0x0de1).get(), 0x0de1);
+    }
+
+    #[test]
+    fn planar_frames_end_each_plane_at_its_last_sample() {
+        // 3x3 NV12: luma rows of stride 4, then one interleaved CbCr plane
+        // with two chroma rows of two samples each.
+        let luma = [10u8, 11, 12, 0, 13, 14, 15, 0, 16, 17, 18];
+        let chroma = [1u8, 2, 3, 4, 0, 0, 5, 6, 7, 8];
+        let nv12 = raw::retro_camera_planar_frame {
+            planes: [luma.as_ptr(), chroma.as_ptr(), chroma[1..].as_ptr()],
+            strides: [4, 6, 6],
+            chroma_step: 2,
+            width: 3,
+            height: 3,
+            rotation: 90,
+            flags: raw::RETRO_CAMERA_PLANAR_FULL_RANGE,
+        };
+
+        let frame = unsafe { CameraPlanarFrame::from_raw(&nv12) }.expect("frame should be valid");
+        assert_eq!(frame.y.data, &luma[..]);
+        assert_eq!(frame.cb.data, &chroma[..9]);
+        assert_eq!(frame.cr.data, &chroma[1..]);
+        assert_eq!(frame.cb.stride, 6);
+        assert_eq!(frame.rotation, 90);
+        assert_eq!(frame.flags, CameraPlanarFlag::FullRange);
+
+        let bad_step = raw::retro_camera_planar_frame {
+            chroma_step: 0,
+            ..nv12
+        };
+        assert!(unsafe { CameraPlanarFrame::from_raw(&bad_step) }.is_none());
+        assert!(unsafe { CameraPlanarFrame::from_raw(std::ptr::null()) }.is_none());
+        assert_eq!(
+            CameraCapabilities::from(CameraCapability::Planar).bits(),
+            1 << raw::retro_camera_buffer::Planar as u64
+        );
     }
 }

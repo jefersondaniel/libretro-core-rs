@@ -10,11 +10,13 @@ use std::pin::Pin;
 use enumflags2::{BitFlags, bitflags};
 
 use crate::raw::{
-    self, RETRO_SIMD_AES, RETRO_SIMD_ASIMD, RETRO_SIMD_AVX, RETRO_SIMD_AVX2, RETRO_SIMD_CMOV,
-    RETRO_SIMD_MMX, RETRO_SIMD_MMXEXT, RETRO_SIMD_MOVBE, RETRO_SIMD_NEON, RETRO_SIMD_POPCNT,
-    RETRO_SIMD_PS, RETRO_SIMD_SSE, RETRO_SIMD_SSE2, RETRO_SIMD_SSE3, RETRO_SIMD_SSE4,
-    RETRO_SIMD_SSE42, RETRO_SIMD_SSSE3, RETRO_SIMD_VFPU, RETRO_SIMD_VFPV3, RETRO_SIMD_VFPV4,
-    RETRO_SIMD_VMX, RETRO_SIMD_VMX128,
+    self, RETRO_SIMD_AES, RETRO_SIMD_ASIMD, RETRO_SIMD_AVX, RETRO_SIMD_AVX2, RETRO_SIMD_AVX512,
+    RETRO_SIMD_CMOV, RETRO_SIMD_CRC32, RETRO_SIMD_FMA3, RETRO_SIMD_FMA4, RETRO_SIMD_LZCNT,
+    RETRO_SIMD_MMX, RETRO_SIMD_MMXEXT, RETRO_SIMD_MOVBE, RETRO_SIMD_NEON, RETRO_SIMD_PCLMUL,
+    RETRO_SIMD_POPCNT, RETRO_SIMD_PS, RETRO_SIMD_SHA1, RETRO_SIMD_SHA256, RETRO_SIMD_SHA512,
+    RETRO_SIMD_SSE, RETRO_SIMD_SSE2, RETRO_SIMD_SSE3, RETRO_SIMD_SSE4, RETRO_SIMD_SSE42,
+    RETRO_SIMD_SSSE3, RETRO_SIMD_VFPU, RETRO_SIMD_VFPV3, RETRO_SIMD_VFPV4, RETRO_SIMD_VMX,
+    RETRO_SIMD_VMX128,
 };
 
 #[bitflags]
@@ -43,6 +45,15 @@ pub enum CpuFeature {
     Movbe = RETRO_SIMD_MOVBE,
     Cmov = RETRO_SIMD_CMOV,
     Asimd = RETRO_SIMD_ASIMD,
+    Avx512 = RETRO_SIMD_AVX512,
+    Lzcnt = RETRO_SIMD_LZCNT,
+    Pclmul = RETRO_SIMD_PCLMUL,
+    Crc32 = RETRO_SIMD_CRC32,
+    Sha512 = RETRO_SIMD_SHA512,
+    Sha1 = RETRO_SIMD_SHA1,
+    Sha256 = RETRO_SIMD_SHA256,
+    Fma3 = RETRO_SIMD_FMA3,
+    Fma4 = RETRO_SIMD_FMA4,
 }
 
 pub type CpuFeatures = BitFlags<CpuFeature>;
@@ -207,6 +218,21 @@ mod tests {
         assert_eq!(
             features.bits(),
             crate::raw::RETRO_SIMD_SSE2 | crate::raw::RETRO_SIMD_AVX2 | crate::raw::RETRO_SIMD_NEON
+        );
+
+        let newer = CpuFeatures::from(CpuFeature::Avx512)
+            | CpuFeature::Lzcnt
+            | CpuFeature::Pclmul
+            | CpuFeature::Crc32
+            | CpuFeature::Sha512
+            | CpuFeature::Sha1
+            | CpuFeature::Sha256
+            | CpuFeature::Fma3
+            | CpuFeature::Fma4;
+        assert_eq!(newer.bits(), 0x1ff << 22);
+        assert_eq!(
+            CpuFeatures::from_bits_truncate(crate::raw::RETRO_SIMD_FMA4),
+            CpuFeature::Fma4
         );
     }
 

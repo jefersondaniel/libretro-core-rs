@@ -125,6 +125,44 @@ The exact helper shape depends on how the core represents timing, but the rule
 is always the same: do not slowly drift away from the `SystemAvInfo` values you
 reported to the frontend.
 
+## Float and Multichannel Audio
+
+A core whose mixer works in float, or whose source has more than two channels,
+can ask the frontend for those formats. Ask once, in `load_game`:
+
+```rust,ignore
+fn load_game(&mut self, _game: Option<GameInfo<'_>>, runtime: &mut Runtime<'_>) -> bool {
+    let mut env = runtime.environment();
+    self.float_audio = env.negotiate_float_audio();
+    self.surround = env.negotiate_multichannel_audio(); // Option<AudioSampleFormats>
+    true
+}
+```
+
+Then send audio in one format only, until the game unloads:
+
+| Negotiated | Send with |
+| --- | --- |
+| Nothing | `audio_sample_batch(&[[i16; 2]])` |
+| Float | `audio_sample_batch_float(&[[f32; 2]])` |
+| Multichannel | `audio_sample_batch_multi(layout, &[i16])` |
+| Multichannel with `AudioSampleFormat::Float` | `audio_sample_batch_multi_float(layout, &[f32])` |
+
+Float samples span -1.0 to 1.0. A multichannel batch holds interleaved frames
+of `layout.channels()` samples, in `AudioSpeaker` order: front left, front
+right, front center, low frequency, back left, back right, and so on. The
+layout may change between batches:
+
+```rust,ignore
+let layout = AudioChannelLayout::SURROUND_5_1;
+let accepted = runtime.audio_sample_batch_multi(layout, &self.surround_samples);
+```
+
+A batch that ends in a partial frame is refused, and so is a layout with
+speakers the frontend does not know. Both return 0. Frontends refuse both
+negotiations unless they support them, so keep the stereo `i16` path as the
+fallback.
+
 ## Frame Time Callback
 
 Frame time is a frontend notification that reports elapsed microseconds between

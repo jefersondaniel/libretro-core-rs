@@ -7,18 +7,24 @@
 //! it does not wrap GL commands or own the frontend's context.
 //! See the book's OpenGL tutorial for a complete lifecycle example.
 
+mod audio;
 mod av;
+mod calendar;
 mod callbacks;
 mod camera;
 mod content;
 mod disk;
+mod display;
 mod environment;
 #[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
 mod glow_context;
 #[cfg(feature = "glow")]
 pub use glow;
 mod hw_render;
+mod hw_shared_context;
+mod hw_upscaler;
 mod input;
+mod link;
 mod memory;
 mod microphone;
 mod midi;
@@ -28,7 +34,11 @@ mod perf;
 mod raw;
 mod sensors;
 mod subsystem;
+mod unix_time;
 mod vfs;
+mod video_decode;
+mod video_views;
+mod vr;
 
 use netplay::NetpacketNotification;
 use std::any::Any;
@@ -41,20 +51,30 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
+pub use audio::{
+    AudioChannelLayout, AudioSampleFormat, AudioSampleFormats, AudioSpeaker, AudioSpeakers,
+};
 pub use av::{
     GameGeometry, SystemAvInfo, SystemAvInfoResponse, SystemTiming, bounded_game_geometry,
     exact_audio_frames_per_video_frame, fixed_system_av_info, game_geometry, silent_stereo_frames,
     silent_stereo_frames_for_video_frame, system_av_info,
 };
+pub use calendar::{CalendarTime, CalendarTimeInterface, CalendarZone};
 pub use callbacks::{
     AudioBufferOccupancy, AudioBufferStatus, AudioCallbackState, CoreProcAddress, FrameTime,
 };
 pub use camera::{
-    CameraCapabilities, CameraCapability, CameraFrameSize, CameraInterface, CameraRawFrame,
-    CameraRequest, CameraTextureFrame, CameraTextureId, CameraTextureTarget,
+    CameraCapabilities, CameraCapability, CameraFrameSize, CameraInterface, CameraPlanarFlag,
+    CameraPlanarFlags, CameraPlanarFrame, CameraPlane, CameraRawFrame, CameraRequest,
+    CameraTextureFrame, CameraTextureId, CameraTextureTarget,
 };
 pub use content::ContentContract;
 pub use disk::{DiskControlInterfaceVersion, DiskIndex, DiskTrayState};
+pub use display::{
+    DisplayCapabilitySource, DisplayColorCaps, DisplayEotf, DisplayEotfs, DisplayGeometry,
+    DisplayMetadata, DisplayPrimaries, HdrMetadata, HdrOutputMode, HdrSourceFormat,
+    HdrSourceFormats, SdrGamutExpansion, ToneMapOperator,
+};
 pub use environment::{
     AudioLatencyMillis, AudioSampleRateHz, AvEnable, AvEnableFlags, DevicePower, ExtendedMessage,
     FastForwardRatio, FastForwardingOverride, Language, MessageKind, MessageProgress,
@@ -68,21 +88,31 @@ pub use hw_render::{
     OPENGL_MODERN_PREFERRED_HW_RENDER_LABEL, opengl_compatibility_hw_render_candidates,
     opengl_modern_preferred_hw_render_candidates,
 };
+pub use hw_shared_context::{HwSharedContext, HwSharedContextCurrent, HwSharedContextInterface};
+pub use hw_upscaler::{
+    HwRenderUpscaler, HwUpscalerFlag, HwUpscalerFlags, HwUpscalerImage, HwUpscalerInputs,
+    HwUpscalerRequest,
+};
 pub use input::{
     AnalogAxis, AnalogStick, ControllerDescription, ControllerDevice, ControllerDeviceSubclass,
     ControllerInfo, InputDescriptor, InputDescriptorId, InputDescriptorIndex,
     InputDeviceCapabilities, InputDeviceCapability, InputPort, JoypadButton, JoypadButtonSet,
     KeyboardCharacter, KeyboardEvent, KeyboardKey, KeyboardModifier, KeyboardModifiers, LedIndex,
     LedInterface, LedState, LightgunAxis, LightgunButton, MouseAxis, MouseButton, MouseWheel,
-    PointerAxis, PointerIndex, RumbleEffect, RumbleInterface, RumbleStrength,
+    PointerAxis, PointerIndex, RumbleEffect, RumbleInterface, RumbleStrength, TouchpadIndex,
+};
+pub use link::{
+    LinkGrant, LinkInterface, LinkMessage, LinkPeers, LinkPending, LinkPort, LinkPortFlag,
+    LinkPortFlags, LinkPortInfo, LinkProtocol, LinkRecvError, LinkTarget, LinkTicks, LinkWait,
+    LinkWake, LinkWakes,
 };
 pub use memory::{
-    CoreMemory, EmulatedAddress, ExtendedGameInfo, FramebufferMemoryAccess,
-    FramebufferMemoryAccessFlags, FramebufferMemoryType, FramebufferMemoryTypes,
-    MemoryDescriptorAlignment, MemoryDescriptorFlag, MemoryDescriptorFlags,
+    CoreMemory, EmulatedAddress, ExecMemMode, ExecMemRegion, ExecutionPhase, ExtendedGameInfo,
+    FramebufferMemoryAccess, FramebufferMemoryAccessFlags, FramebufferMemoryType,
+    FramebufferMemoryTypes, MemoryDescriptorAlignment, MemoryDescriptorFlag, MemoryDescriptorFlags,
     MemoryDescriptorMinAccessSize, MemoryMapDescriptor, MemoryMapLen, MemoryMapMask,
-    MemoryMapOffset, MemoryRegion, SavestateContext, SerializationQuirk, SerializationQuirks,
-    SoftwareFramebuffer, SoftwareFramebufferRequest,
+    MemoryMapOffset, MemoryRegion, MemoryStatus, SavestateContext, SerializationQuirk,
+    SerializationQuirks, SoftwareFramebuffer, SoftwareFramebufferRequest,
 };
 pub use microphone::{
     Microphone, MicrophoneInterface, MicrophoneParams, MicrophoneRateHz, MicrophoneReadError,
@@ -110,18 +140,18 @@ pub use raw::{
     RETRO_DEVICE_ID_MOUSE_X, RETRO_DEVICE_ID_POINTER_PRESSED, RETRO_DEVICE_ID_POINTER_Y,
     RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_JOYPAD,
     RETRO_DEVICE_KEYBOARD, RETRO_DEVICE_LIGHTGUN, RETRO_DEVICE_MOUSE, RETRO_DEVICE_NONE,
-    RETRO_DEVICE_POINTER, RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER,
-    RETRO_ENVIRONMENT_GET_GAME_INFO_EXT, RETRO_ENVIRONMENT_GET_LOG_INTERFACE,
-    RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, RETRO_ENVIRONMENT_GET_VARIABLE,
-    RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE,
-    RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE,
-    RETRO_ENVIRONMENT_SET_GEOMETRY, RETRO_ENVIRONMENT_SET_HW_RENDER,
-    RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK,
-    RETRO_ENVIRONMENT_SET_MESSAGE, RETRO_ENVIRONMENT_SET_PIXEL_FORMAT,
-    RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK, RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME,
-    RETRO_ENVIRONMENT_SET_VARIABLES, RETRO_HW_FRAME_BUFFER_VALID, RETRO_MEMORY_ROM,
-    RETRO_MEMORY_RTC, RETRO_MEMORY_SAVE_RAM, RETRO_MEMORY_SYSTEM_RAM, RETRO_MEMORY_VIDEO_RAM,
-    RETRO_REGION_NTSC, RETRO_REGION_PAL,
+    RETRO_DEVICE_POINTER, RETRO_DEVICE_TOUCHPAD,
+    RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, RETRO_ENVIRONMENT_GET_GAME_INFO_EXT,
+    RETRO_ENVIRONMENT_GET_LOG_INTERFACE, RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER,
+    RETRO_ENVIRONMENT_GET_VARIABLE, RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE,
+    RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, RETRO_ENVIRONMENT_SET_CONTROLLER_INFO,
+    RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE, RETRO_ENVIRONMENT_SET_GEOMETRY,
+    RETRO_ENVIRONMENT_SET_HW_RENDER, RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS,
+    RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK, RETRO_ENVIRONMENT_SET_MESSAGE,
+    RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, RETRO_ENVIRONMENT_SET_PROC_ADDRESS_CALLBACK,
+    RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, RETRO_ENVIRONMENT_SET_VARIABLES,
+    RETRO_HW_FRAME_BUFFER_VALID, RETRO_MEMORY_ROM, RETRO_MEMORY_RTC, RETRO_MEMORY_SAVE_RAM,
+    RETRO_MEMORY_SYSTEM_RAM, RETRO_MEMORY_VIDEO_RAM, RETRO_REGION_NTSC, RETRO_REGION_PAL,
     retro_audio_buffer_status_callback as RawAudioBufferStatusCallback,
     retro_audio_callback as RawAudioCallback, retro_audio_sample_batch_t, retro_audio_sample_t,
     retro_environment_t, retro_frame_time_callback as RawFrameTimeCallback,
@@ -135,15 +165,34 @@ pub use raw::{
 };
 pub use sensors::{
     LocationInterface, LocationIntervalMeters, LocationIntervalMillis, LocationPosition, Sensor,
-    SensorAction, SensorInput, SensorInterface, SensorRateHz,
+    SensorAction, SensorInput, SensorInterface, SensorRateHz, SensorSubdevice,
 };
 pub use subsystem::{
     SubsystemId, SubsystemInfo, SubsystemMemoryInfo, SubsystemMemoryType, SubsystemRomInfo,
 };
+pub use unix_time::UnixTime;
 pub use vfs::{
-    VfsDirectory, VfsFile, VfsFileAccess, VfsFileAccessFlags, VfsFileAccessHint,
-    VfsFileAccessHints, VfsInterface, VfsInterfaceVersion, VfsMetadata, VfsSeekPosition,
-    VfsStatFlag, VfsStatFlags,
+    VfsAuthorizedLocation, VfsCopy, VfsCopyFlag, VfsCopyFlags, VfsCopyProgress, VfsCopyStatus,
+    VfsDirectory, VfsEntryMetadata, VfsFile, VfsFileAccess, VfsFileAccessFlags, VfsFileAccessHint,
+    VfsFileAccessHints, VfsFileIdentity, VfsFileOwner, VfsFileType, VfsInterface,
+    VfsInterfaceVersion, VfsLookup, VfsMetadata, VfsMetadata64, VfsSeekPosition, VfsStatFlag,
+    VfsStatFlags, VfsVerityStatus, VfsVolume, VfsVolumeFlag, VfsVolumeFlags, VfsVolumeKind,
+    VfsVolumeQueries, VfsVolumeQuery,
+};
+pub use video_decode::{
+    VideoDecodeError, VideoDecodeFrame, VideoDecodeGpuApi, VideoDecodeGpuFrame,
+    VideoDecodeInterface, VideoDecodePicture, VideoDecodePlane, VideoDecoder,
+};
+pub use video_views::{
+    VideoScreen, VideoScreenAnchor, VideoScreenBlend, VideoScreenBuffer, VideoScreenBufferPixels,
+    VideoScreenFlag, VideoScreenFlags, VideoScreenFormat, VideoScreenImage, VideoScreenShow,
+    VideoScreenState, VideoView, VideoViewEye, VideoViews, VideoViewsAccepted, VideoViewsStatus,
+    VideoViewsStatusFlags,
+};
+pub use vr::{
+    VrControllerPoses, VrEyeState, VrFov, VrFrameEvent, VrFrameEvents, VrFrameState, VrHand,
+    VrHandJoint, VrHandJointSource, VrHandJointState, VrHandJoints, VrHeadPose, VrPose,
+    VrReferenceSpace,
 };
 
 type CoreFactory = fn() -> CoreBundle;
@@ -461,6 +510,8 @@ type FrameTimeHandler = Box<dyn Fn(&mut dyn Core, FrameTime) + Send + Sync>;
 type LocationLifecycleHandler = Box<dyn Fn(&mut dyn Core) + Send + Sync>;
 type CameraRawFrameHandler = Box<dyn Fn(&mut dyn Core, CameraRawFrame<'_>) + Send + Sync>;
 type CameraTextureFrameHandler = Box<dyn Fn(&mut dyn Core, CameraTextureFrame) + Send + Sync>;
+type CameraPlanarFrameHandler = Box<dyn Fn(&mut dyn Core, CameraPlanarFrame<'_>) + Send + Sync>;
+type SavestateReleaseHandler = Box<dyn Fn(&mut dyn Core, &[u8]) + Send + Sync>;
 
 type ListenerId = usize;
 
@@ -499,9 +550,21 @@ struct CoreEventHandlers {
     camera_deinitialized: Vec<EventListener<LocationLifecycleHandler>>,
     camera_raw_frame: Vec<EventListener<CameraRawFrameHandler>>,
     camera_texture_frame: Vec<EventListener<CameraTextureFrameHandler>>,
+    camera_planar_frame: Vec<EventListener<CameraPlanarFrameHandler>>,
+    savestate_release: Option<SavestateReleaseHandler>,
 }
 
 impl CoreEventHandlers {
+    fn has_savestate_release(&self) -> bool {
+        self.savestate_release.is_some()
+    }
+
+    fn dispatch_savestate_release(&self, core: &mut dyn Core, state: &[u8]) {
+        if let Some(callback) = &self.savestate_release {
+            callback(core, state);
+        }
+    }
+
     fn has_keyboard_event(&self) -> bool {
         !self.keyboard_event.is_empty()
     }
@@ -584,6 +647,12 @@ impl CoreEventHandlers {
 
     fn dispatch_camera_texture_frame(&self, core: &mut dyn Core, frame: CameraTextureFrame) {
         for listener in &self.camera_texture_frame {
+            (listener.callback)(core, frame);
+        }
+    }
+
+    fn dispatch_camera_planar_frame(&self, core: &mut dyn Core, frame: CameraPlanarFrame<'_>) {
+        for listener in &self.camera_planar_frame {
             (listener.callback)(core, frame);
         }
     }
@@ -738,6 +807,26 @@ impl<C: Core> CoreEventConfig<C> {
         self
     }
 
+    /// Receives each state saved in `SavestateContext::SameInstanceManaged`
+    /// after its last use, so the core can release what the state refers to.
+    ///
+    /// Setting it registers `RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME`, which
+    /// lets the frontend save and load managed states.
+    pub fn set_savestate_release_callback(&mut self, callback: fn(&mut C, &[u8])) -> &mut Self {
+        self.handlers.savestate_release = Some(Box::new(move |core, state| {
+            let core = (core as &mut dyn Any)
+                .downcast_mut::<C>()
+                .expect("registered savestate release callback received the wrong core type");
+            callback(core, state);
+        }));
+        self
+    }
+
+    pub fn clear_savestate_release_callback(&mut self) -> &mut Self {
+        self.handlers.savestate_release = None;
+        self
+    }
+
     pub fn add_location_initialized_listener(&mut self, listener: fn(&mut C)) -> &mut Self {
         add_listener(
             &mut self.handlers.location_initialized,
@@ -879,6 +968,36 @@ impl<C: Core> CoreEventConfig<C> {
         self
     }
 
+    /// Frames arrive only if the camera request includes
+    /// `CameraCapability::Planar` and the frontend grants it.
+    pub fn add_camera_planar_frame_listener(
+        &mut self,
+        listener: fn(&mut C, CameraPlanarFrame<'_>),
+    ) -> &mut Self {
+        add_listener(
+            &mut self.handlers.camera_planar_frame,
+            listener as ListenerId,
+            Box::new(move |core, frame| {
+                let core = (core as &mut dyn Any)
+                    .downcast_mut::<C>()
+                    .expect("registered camera planar-frame listener received the wrong core type");
+                listener(core, frame);
+            }),
+        );
+        self
+    }
+
+    pub fn remove_camera_planar_frame_listener(
+        &mut self,
+        listener: fn(&mut C, CameraPlanarFrame<'_>),
+    ) -> &mut Self {
+        remove_listener(
+            &mut self.handlers.camera_planar_frame,
+            listener as ListenerId,
+        );
+        self
+    }
+
     fn into_handlers(self) -> CoreEventHandlers {
         self.handlers
     }
@@ -942,6 +1061,22 @@ pub trait Core: Any + Send + 'static {
     }
     fn unserialize(&mut self, _data: &[u8]) -> bool {
         false
+    }
+    /// `serialize_size` for a state saved in `context`, which is what
+    /// `RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT` reports, or `Normal` if the
+    /// frontend reports nothing. Defaults to `serialize_size`.
+    fn serialize_size_for(&self, _context: SavestateContext) -> usize {
+        self.serialize_size()
+    }
+    /// `serialize` in `context`; see `serialize_size_for`. Defaults to
+    /// `serialize`.
+    fn serialize_for(&self, _context: SavestateContext, data: &mut [u8]) -> bool {
+        self.serialize(data)
+    }
+    /// `unserialize` in `context`; see `serialize_size_for`. Defaults to
+    /// `unserialize`.
+    fn unserialize_for(&mut self, _context: SavestateContext, data: &[u8]) -> bool {
+        self.unserialize(data)
     }
     fn cheat_reset(&mut self) {}
     fn cheat_set(&mut self, _index: CheatIndex, _enabled: bool, _code: Option<CheatCode<'_>>) {}
@@ -1280,16 +1415,45 @@ impl<'a> Environment<'a> {
             (&mut info as *mut raw::retro_vfs_interface_info).cast::<c_void>(),
         );
         if ok && !info.iface.is_null() {
-            // SAFETY: On success, the frontend populated `iface` with a valid
-            // interface table. Copying the function pointers avoids borrowing
-            // frontend-owned storage through the public wrapper.
-            Some(VfsInterface::new(
-                VfsInterfaceVersion::new(info.required_interface_version),
-                unsafe { *info.iface },
-            ))
+            // SAFETY: On success, the frontend populated `iface` with an
+            // interface table of the version it reported. Copying the
+            // function pointers avoids borrowing frontend-owned storage
+            // through the public wrapper.
+            Some(unsafe {
+                VfsInterface::from_frontend(
+                    VfsInterfaceVersion::new(info.required_interface_version),
+                    info.iface,
+                )
+            })
         } else {
             None
         }
+    }
+
+    /// Locations the frontend lets the core reach through the VFS, such as
+    /// Android `saf://` trees.
+    pub fn vfs_authorized_locations(&mut self) -> Option<Vec<VfsAuthorizedLocation>> {
+        let mut raw = raw::retro_vfs_authorized_locations::default();
+        if !self.call_env(
+            raw::RETRO_ENVIRONMENT_GET_VFS_AUTHORIZED_LOCATIONS,
+            (&mut raw as *mut raw::retro_vfs_authorized_locations).cast::<c_void>(),
+        ) {
+            return None;
+        }
+        if raw.locations.is_null() || raw.count == 0 {
+            return Some(Vec::new());
+        }
+        // SAFETY: On success, the frontend points `locations` at `count`
+        // entries whose strings live until the call returns; they are copied
+        // here.
+        let locations = unsafe { std::slice::from_raw_parts(raw.locations, raw.count) };
+        Some(
+            locations
+                .iter()
+                // SAFETY: The frontend gives valid C strings, `label` nullable.
+                .filter_map(|location| unsafe { VfsAuthorizedLocation::from_raw(location) })
+                .collect(),
+        )
     }
 
     pub fn set_content_info_overrides(&mut self, overrides: &[ContentInfoOverride]) -> bool {
@@ -1744,6 +1908,46 @@ impl<'a> Runtime<'a> {
         ) != 0
     }
 
+    pub fn touchpad_axis(
+        &self,
+        port: impl Into<InputPort>,
+        index: impl Into<TouchpadIndex>,
+        axis: PointerAxis,
+    ) -> i16 {
+        self.input_state_raw(
+            port.into(),
+            ControllerDevice::Touchpad,
+            index.into().as_raw(),
+            axis.as_raw(),
+        )
+    }
+
+    pub fn touchpad_pressed(
+        &self,
+        port: impl Into<InputPort>,
+        index: impl Into<TouchpadIndex>,
+    ) -> bool {
+        self.input_state_raw(
+            port.into(),
+            ControllerDevice::Touchpad,
+            index.into().as_raw(),
+            input::pointer_pressed_id(),
+        ) != 0
+    }
+
+    /// Returns how many fingers are on the port's `touchpad`, counting from 0.
+    pub fn touchpad_count(&self, port: impl Into<InputPort>, touchpad: u32) -> i16 {
+        let Some(index) = TouchpadIndex::new(touchpad, 0) else {
+            return 0;
+        };
+        self.input_state_raw(
+            port.into(),
+            ControllerDevice::Touchpad,
+            index.as_raw(),
+            input::pointer_count_id(),
+        )
+    }
+
     pub fn lightgun_axis(&self, port: impl Into<InputPort>, axis: LightgunAxis) -> i16 {
         self.input_state_raw(port.into(), ControllerDevice::Lightgun, 0, axis.as_raw())
     }
@@ -1903,6 +2107,51 @@ impl<'a> Runtime<'a> {
         unsafe { callback(frames.as_ptr().cast::<i16>(), frames.len()) }
     }
 
+    /// Sends stereo frames of samples in -1.0..=1.0, once
+    /// `Environment::negotiate_float_audio` has returned `true`.
+    pub fn audio_sample_batch_float(&self, frames: &[[f32; 2]]) -> usize {
+        let Some(callback) = self.state.callbacks.audio_sample_batch_float else {
+            return 0;
+        };
+        // SAFETY: `callback` comes from the frontend via the libretro ABI.
+        unsafe { callback(frames.as_ptr().cast::<f32>(), frames.len()) }
+    }
+
+    /// Sends interleaved `layout` frames, once
+    /// `Environment::negotiate_multichannel_audio` has returned `Some`.
+    ///
+    /// Returns 0 without calling the frontend when `samples` ends in a partial
+    /// frame.
+    pub fn audio_sample_batch_multi(&self, layout: AudioChannelLayout, samples: &[i16]) -> usize {
+        let Some(callback) = self.state.callbacks.audio_sample_multi.batch_int16 else {
+            return 0;
+        };
+        let Some(frames) = layout.frames_in(samples.len()) else {
+            return 0;
+        };
+        // SAFETY: `callback` comes from the frontend via the libretro ABI, and
+        // `samples` holds `frames` whole frames of `layout`.
+        unsafe { callback(samples.as_ptr(), frames, layout.channels(), layout.as_raw()) }
+    }
+
+    /// Like `audio_sample_batch_multi`, with samples in -1.0..=1.0, once
+    /// `negotiate_multichannel_audio` has returned `AudioSampleFormat::Float`.
+    pub fn audio_sample_batch_multi_float(
+        &self,
+        layout: AudioChannelLayout,
+        samples: &[f32],
+    ) -> usize {
+        let Some(callback) = self.state.callbacks.audio_sample_multi.batch_float else {
+            return 0;
+        };
+        let Some(frames) = layout.frames_in(samples.len()) else {
+            return 0;
+        };
+        // SAFETY: `callback` comes from the frontend via the libretro ABI, and
+        // `samples` holds `frames` whole frames of `layout`.
+        unsafe { callback(samples.as_ptr(), frames, layout.channels(), layout.as_raw()) }
+    }
+
     /// Returns the current frontend render target, including the default framebuffer (zero).
     ///
     /// Query this each frame while the hardware context is active. `None` means
@@ -2045,6 +2294,7 @@ pub mod __private {
                     let has_audio_callback = state.event_handlers.has_audio_callback();
                     let has_audio_buffer_status = state.event_handlers.has_audio_buffer_status();
                     let frame_time_reference = state.event_handlers.frame_time_reference();
+                    let has_savestate_release = state.event_handlers.has_savestate_release();
                     let mut env = Environment { state };
                     if has_keyboard_event {
                         let _ = env.set_keyboard_callback();
@@ -2057,6 +2307,9 @@ pub mod __private {
                     }
                     if let Some(reference) = frame_time_reference {
                         let _ = env.set_frame_time_callback(reference);
+                    }
+                    if has_savestate_release {
+                        let _ = env.set_savestate_lifetime();
                     }
                 });
             });
@@ -2113,6 +2366,7 @@ pub mod __private {
             });
             // A session the frontend never stopped ends with the core.
             netplay::end_session();
+            link::end_link_interfaces();
             state.end_content_session();
             state.reset_frontend_state();
             state.core = None;
@@ -2222,7 +2476,8 @@ pub mod __private {
     pub fn retro_serialize_size() -> usize {
         with_state("retro_serialize_size", 0, |state| {
             catch_state_callback(state, "retro_serialize_size", 0, |state| {
-                state.with_core(|core, _| core.serialize_size())
+                let context = savestate_context_or_normal(state);
+                state.with_core(|core, _| core.serialize_size_for(context))
             })
         })
     }
@@ -2236,7 +2491,8 @@ pub mod __private {
             // SAFETY: Caller provided a writable buffer of `len` bytes.
             let buffer = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) };
             catch_state_callback(state, "retro_serialize", false, |state| {
-                state.with_core(|core, _| core.serialize(buffer))
+                let context = savestate_context_or_normal(state);
+                state.with_core(|core, _| core.serialize_for(context, buffer))
             })
         })
     }
@@ -2250,7 +2506,8 @@ pub mod __private {
             // SAFETY: Caller provided a readable buffer of `len` bytes.
             let buffer = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
             catch_state_callback(state, "retro_unserialize", false, |state| {
-                state.with_core(|core, _| core.unserialize(buffer))
+                let context = savestate_context_or_normal(state);
+                state.with_core(|core, _| core.unserialize_for(context, buffer))
             })
         })
     }
@@ -2290,6 +2547,7 @@ pub mod __private {
             if !loaded {
                 // A request from content that did not load must not reach the next one.
                 state.requested_system_av_info = None;
+                state.forget_content_resources();
             }
             loaded
         })
@@ -2319,6 +2577,7 @@ pub mod __private {
             if !loaded {
                 // A request from content that did not load must not reach the next one.
                 state.requested_system_av_info = None;
+                state.forget_content_resources();
             }
             loaded
         })
@@ -2544,6 +2803,9 @@ struct CoreCallbacks {
     audio_sample_batch: raw::retro_audio_sample_batch_t,
     input_poll: raw::retro_input_poll_t,
     input_state: raw::retro_input_state_t,
+    /// Negotiated in `load_game`; valid until `retro_unload_game`.
+    audio_sample_batch_float: raw::retro_audio_sample_batch_float_t,
+    audio_sample_multi: raw::retro_audio_sample_multi_callback,
 }
 
 struct ContentInfoOverrideStorage {
@@ -2599,6 +2861,14 @@ struct CoreState {
     /// Counts `retro_unload_game` and `retro_deinit` calls, so an answer to
     /// a request is delivered only to the content session that made it.
     content_session: u64,
+    /// The open lend of each screen's image buffer.
+    video_screen_lends:
+        [Option<std::sync::Arc<video_views::VideoScreenLend>>; raw::RETRO_VIDEO_SCREENS_MAX],
+    /// The upscaler's inputs, which the frontend reads as late as the next
+    /// video refresh.
+    upscaler_inputs: Option<Box<raw::retro_hw_upscaler_inputs>>,
+    /// The life of the hardware context that shared contexts belong to.
+    hw_context_life: Option<std::sync::Arc<hw_shared_context::HwContextLife>>,
 }
 
 /// A system AV info change taken out of the locked state, ready to be sent
@@ -2657,6 +2927,14 @@ fn send_system_av_info_request(request: SystemAvInfoRequest) {
     });
 }
 
+/// The context for `Core::serialize_size_for` and its siblings. `Normal`, the
+/// strictest, when the frontend reports none.
+fn savestate_context_or_normal(state: &mut CoreState) -> SavestateContext {
+    Environment { state }
+        .savestate_context()
+        .unwrap_or_default()
+}
+
 impl CoreState {
     fn with_core<T>(&mut self, f: impl FnOnce(&mut dyn Core, &mut CoreState) -> T) -> T {
         let core = self.core.take().unwrap_or_else(|| {
@@ -2703,7 +2981,26 @@ impl CoreState {
     /// an answer still on its way is not delivered.
     fn end_content_session(&mut self) {
         self.requested_system_av_info = None;
+        self.forget_content_resources();
         self.content_session = self.content_session.wrapping_add(1);
+    }
+
+    /// Drops what the frontend handed out for the content: negotiated audio
+    /// entry points and lent screen buffers.
+    fn forget_content_resources(&mut self) {
+        self.callbacks.audio_sample_batch_float = None;
+        self.callbacks.audio_sample_multi = raw::retro_audio_sample_multi_callback::default();
+        for lend in self.video_screen_lends.iter_mut().filter_map(Option::take) {
+            lend.close();
+        }
+        self.end_hw_context_life();
+    }
+
+    /// Stops shared contexts from reaching a hardware context that is gone.
+    fn end_hw_context_life(&mut self) {
+        if let Some(life) = self.hw_context_life.take() {
+            life.end();
+        }
     }
 }
 
@@ -2799,6 +3096,11 @@ impl Drop for NameStateHolder {
 /// Whether this thread is running a wrapper callback that holds the state.
 fn thread_holds_wrapper_state() -> bool {
     STATE_HOLDER.get().is_some()
+}
+
+/// The wrapper callback running on this thread, if any.
+fn wrapper_state_holder() -> Option<&'static str> {
+    STATE_HOLDER.get()
 }
 
 /// Marks the state lock as held by one callback on this thread until dropped,
@@ -2939,6 +3241,8 @@ unsafe extern "C" fn hw_context_reset_trampoline() {
 }
 
 fn dispatch_hw_context_reset(state: &mut CoreState) {
+    // Contexts shared with an earlier context share with nothing now.
+    state.end_hw_context_life();
     state.creating_glow_context_allowed = true;
     catch_state_callback(state, "hw_context_reset", (), |state| {
         state.with_core(|core, state| {
@@ -2959,6 +3263,8 @@ unsafe extern "C" fn hw_context_destroy_trampoline() {
                 core.hw_context_destroy(&mut runtime);
             });
         });
+        // Shared contexts the core kept are left to the frontend.
+        state.end_hw_context_life();
     });
 }
 
@@ -3008,6 +3314,23 @@ pub(crate) unsafe extern "C" fn audio_set_state_trampoline(enabled: bool) {
                 state
                     .event_handlers
                     .dispatch_audio_callback_state_changed(core, enabled);
+            });
+        });
+    });
+}
+
+pub(crate) unsafe extern "C" fn savestate_release_trampoline(data: *const c_void, size: usize) {
+    with_state("savestate_release", (), |state| {
+        catch_state_callback(state, "savestate_release", (), |state| {
+            let bytes = if data.is_null() {
+                &[][..]
+            } else {
+                // SAFETY: The frontend passes the `size` bytes the core saved,
+                // valid for the duration of the call.
+                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }
+            };
+            state.with_core(|core, state| {
+                state.event_handlers.dispatch_savestate_release(core, bytes);
             });
         });
     });
@@ -3136,6 +3459,24 @@ pub(crate) unsafe extern "C" fn camera_frame_opengl_texture_trampoline(
                 state
                     .event_handlers
                     .dispatch_camera_texture_frame(core, frame);
+            });
+        });
+    });
+}
+
+pub(crate) unsafe extern "C" fn camera_frame_planar_trampoline(
+    frame: *const raw::retro_camera_planar_frame,
+) {
+    // SAFETY: The frontend's planes are valid for the duration of this call.
+    let Some(frame) = (unsafe { CameraPlanarFrame::from_raw(frame) }) else {
+        return;
+    };
+    with_state("camera_frame_planar", (), |state| {
+        catch_state_callback(state, "camera_frame_planar", (), |state| {
+            state.with_core(|core, state| {
+                state
+                    .event_handlers
+                    .dispatch_camera_planar_frame(core, frame);
             });
         });
     });
@@ -3539,6 +3880,12 @@ mod tests {
             texture_target: u32,
             affine: [f32; 9],
         },
+        Planar {
+            width: u32,
+            luma: Vec<u8>,
+            cb: Vec<u8>,
+            cr: Vec<u8>,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3631,8 +3978,7 @@ mod tests {
     static CAPTURED_LED_STATES: OnceLock<Mutex<Vec<(i32, i32)>>> = OnceLock::new();
     static CAPTURED_RUMBLE_STATES: OnceLock<Mutex<Vec<(u32, raw::retro_rumble_effect, u16)>>> =
         OnceLock::new();
-    static CAPTURED_SENSOR_STATES: OnceLock<Mutex<Vec<(u32, raw::retro_sensor_action, u32)>>> =
-        OnceLock::new();
+    static CAPTURED_SENSOR_STATES: OnceLock<Mutex<Vec<(u32, u32, u32)>>> = OnceLock::new();
     static CAPTURED_LOCATION_INTERVALS: OnceLock<Mutex<Vec<(u32, u32)>>> = OnceLock::new();
     static CAPTURED_LOCATION_STARTS: OnceLock<Mutex<u32>> = OnceLock::new();
     static CAPTURED_LOCATION_STOPS: OnceLock<Mutex<u32>> = OnceLock::new();
@@ -3714,6 +4060,25 @@ mod tests {
         dirent_get_name: Some(capture_vfs_dirent_get_name),
         dirent_is_dir: Some(capture_vfs_dirent_is_dir),
         closedir: Some(capture_vfs_closedir),
+        // The mock reports VFS v3, so these must never be copied.
+        stat_64: Some(capture_vfs_stat_64),
+        set_readonly: None,
+        get_mtime: None,
+        set_mtime: None,
+        copy_begin: None,
+        copy_step: None,
+        copy_close: None,
+        dirent_stat: None,
+        read_at: None,
+        write_at: None,
+        view: None,
+        map: None,
+        identity: None,
+        stat_identity: None,
+        volume: None,
+        stat_volume: None,
+        verity_measure: None,
+        verity_enable: None,
     };
 
     #[derive(Clone, Copy, Debug, Default)]
@@ -4315,7 +4680,8 @@ mod tests {
                 .add_camera_initialized_listener(Self::camera_initialized)
                 .add_camera_deinitialized_listener(Self::camera_deinitialized)
                 .add_camera_raw_frame_listener(Self::camera_raw_frame)
-                .add_camera_texture_frame_listener(Self::camera_texture_frame);
+                .add_camera_texture_frame_listener(Self::camera_texture_frame)
+                .add_camera_planar_frame_listener(Self::camera_planar_frame);
         }
     }
 
@@ -4354,6 +4720,18 @@ mod tests {
                     texture_id: frame.texture_id.get(),
                     texture_target: frame.texture_target.get(),
                     affine: frame.affine,
+                });
+        }
+
+        fn camera_planar_frame(&mut self, frame: CameraPlanarFrame<'_>) {
+            self.calls
+                .lock()
+                .expect("camera calls mutex poisoned")
+                .push(CameraEvent::Planar {
+                    width: frame.width,
+                    luma: frame.y.data.to_vec(),
+                    cb: frame.cb.data.to_vec(),
+                    cr: frame.cr.data.to_vec(),
                 });
         }
     }
@@ -4720,7 +5098,7 @@ mod tests {
         CAPTURED_RUMBLE_STATES.get_or_init(|| Mutex::new(Vec::new()))
     }
 
-    fn captured_sensor_states() -> &'static Mutex<Vec<(u32, raw::retro_sensor_action, u32)>> {
+    fn captured_sensor_states() -> &'static Mutex<Vec<(u32, u32, u32)>> {
         CAPTURED_SENSOR_STATES.get_or_init(|| Mutex::new(Vec::new()))
     }
 
@@ -5281,6 +5659,9 @@ mod tests {
             (RETRO_DEVICE_POINTER, 1, RETRO_DEVICE_ID_POINTER_PRESSED) => 1,
             (RETRO_DEVICE_POINTER, 0, raw::RETRO_DEVICE_ID_POINTER_COUNT) => 2,
             (RETRO_DEVICE_POINTER, 1, raw::RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN) => 1,
+            (RETRO_DEVICE_TOUCHPAD, 17, raw::RETRO_DEVICE_ID_POINTER_X) => 512,
+            (RETRO_DEVICE_TOUCHPAD, 17, RETRO_DEVICE_ID_POINTER_PRESSED) => 1,
+            (RETRO_DEVICE_TOUCHPAD, 16, raw::RETRO_DEVICE_ID_POINTER_COUNT) => 2,
             (RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X) => 99,
             (RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER) => 1,
             (RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN) => 1,
@@ -5307,16 +5688,12 @@ mod tests {
         strength != 0
     }
 
-    unsafe extern "C" fn capture_sensor_state(
-        port: u32,
-        action: raw::retro_sensor_action,
-        rate: u32,
-    ) -> bool {
+    unsafe extern "C" fn capture_sensor_state(port: u32, action: u32, rate: u32) -> bool {
         captured_sensor_states()
             .lock()
             .expect("sensor state capture mutex poisoned")
             .push((port, action, rate));
-        action != raw::retro_sensor_action::IlluminanceEnable
+        action != raw::retro_sensor_action::IlluminanceEnable as u32
     }
 
     unsafe extern "C" fn capture_sensor_input(port: u32, id: u32) -> f32 {
@@ -5890,6 +6267,34 @@ mod tests {
         (raw::RETRO_VFS_STAT_IS_VALID | raw::RETRO_VFS_STAT_IS_DIRECTORY) as i32
     }
 
+    unsafe extern "C" fn capture_vfs_stat_64(_path: *const c_char, size: *mut i64) -> i32 {
+        unsafe { *size = 8 };
+        raw::RETRO_VFS_STAT_IS_VALID as i32
+    }
+
+    unsafe extern "C" fn vfs_authorized_locations_env(command: u32, data: *mut c_void) -> bool {
+        if command != raw::RETRO_ENVIRONMENT_GET_VFS_AUTHORIZED_LOCATIONS {
+            return false;
+        }
+        let locations = Box::leak(Box::new([
+            raw::retro_vfs_authorized_location {
+                path: c"saf://tree/primary%3AGames".as_ptr(),
+                label: c"Games".as_ptr(),
+                flags: 0,
+            },
+            raw::retro_vfs_authorized_location {
+                path: c"saf://tree/primary%3ASaves".as_ptr(),
+                label: ptr::null(),
+                flags: 0,
+            },
+        ]));
+        let list = unsafe { data.cast::<raw::retro_vfs_authorized_locations>().as_mut() }
+            .expect("authorized locations must be non-null");
+        list.locations = locations.as_ptr();
+        list.count = locations.len();
+        true
+    }
+
     unsafe extern "C" fn capture_vfs_mkdir(path: *const c_char) -> i32 {
         captured_vfs_mkdirs()
             .lock()
@@ -6371,6 +6776,7 @@ mod tests {
                 assert_eq!(callback.height, 240);
                 assert!(callback.frame_raw_framebuffer.is_some());
                 assert!(callback.frame_opengl_texture.is_some());
+                assert!(callback.frame_planar.is_some());
                 assert!(callback.initialized.is_some());
                 assert!(callback.deinitialized.is_some());
                 callback.start = Some(capture_camera_start);
@@ -6994,6 +7400,12 @@ mod tests {
             sensor_interface.input(2, SensorInput::GyroscopeZ),
             Some(2.5)
         );
+        let nunchuk = sensor_interface.subdevice(SensorSubdevice::LEFT_HAND);
+        assert!(nunchuk.enable(2, Sensor::Accelerometer, SensorRateHz::new(100)));
+        assert_eq!(
+            nunchuk.input(2, SensorInput::GyroscopeZ),
+            Some(2.0 + 0x105 as f32 / 10.0)
+        );
         let location_interface = env
             .location_interface()
             .expect("location interface should be available");
@@ -7112,11 +7524,16 @@ mod tests {
             vec![
                 (
                     2,
-                    raw::retro_sensor_action::AccelerometerEnable,
+                    raw::retro_sensor_action::AccelerometerEnable as u32,
                     SensorRateHz::new(60).as_raw(),
                 ),
-                (2, raw::retro_sensor_action::GyroscopeDisable, 0),
-                (2, raw::retro_sensor_action::IlluminanceEnable, 15),
+                (2, raw::retro_sensor_action::GyroscopeDisable as u32, 0),
+                (2, raw::retro_sensor_action::IlluminanceEnable as u32, 15),
+                (
+                    2,
+                    0x100 | raw::retro_sensor_action::AccelerometerEnable as u32,
+                    100
+                ),
             ]
         );
         assert_eq!(
@@ -7444,6 +7861,8 @@ mod tests {
         assert!(stat.flags.contains(VfsStatFlag::Valid));
         assert!(stat.flags.contains(VfsStatFlag::Directory));
         assert_eq!(stat.size, Some(8));
+        // A v3 table ends before `stat_64`, so it must not be read.
+        assert_eq!(vfs.stat_64("/tmp/test.bin"), None);
         assert!(vfs.remove_file("/tmp/remove.bin"));
         assert!(vfs.rename("/tmp/old.bin", "/tmp/new.bin"));
         assert!(vfs.create_dir("/tmp/new-dir"));
@@ -7510,6 +7929,1416 @@ mod tests {
                 .expect("VFS dir close capture mutex poisoned"),
             1
         );
+    }
+
+    #[test]
+    fn vfs_authorized_locations_copy_frontend_strings() {
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(vfs_authorized_locations_env);
+        let mut env = Environment { state: &mut state };
+
+        assert_eq!(
+            env.vfs_authorized_locations(),
+            Some(vec![
+                VfsAuthorizedLocation {
+                    path: "saf://tree/primary%3AGames".to_string(),
+                    label: Some("Games".to_string()),
+                    flags: 0,
+                },
+                VfsAuthorizedLocation {
+                    path: "saf://tree/primary%3ASaves".to_string(),
+                    label: None,
+                    flags: 0,
+                },
+            ])
+        );
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert_eq!(env.vfs_authorized_locations(), None);
+    }
+
+    #[test]
+    fn negotiated_audio_reaches_the_frontend_until_the_session_ends() {
+        #[derive(Debug, PartialEq)]
+        enum Batch {
+            Float(Vec<f32>),
+            Multi(Vec<i16>, u32, u32),
+            MultiFloat(Vec<f32>, u32, u32),
+        }
+        static BATCHES: Mutex<Vec<Batch>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn batch_float(data: *const f32, frames: usize) -> usize {
+            let samples = unsafe { std::slice::from_raw_parts(data, frames * 2) };
+            BATCHES.lock().unwrap().push(Batch::Float(samples.to_vec()));
+            frames
+        }
+        unsafe extern "C" fn batch_multi(
+            data: *const i16,
+            frames: usize,
+            channels: u32,
+            layout: u32,
+        ) -> usize {
+            let samples = unsafe { std::slice::from_raw_parts(data, frames * channels as usize) };
+            BATCHES
+                .lock()
+                .unwrap()
+                .push(Batch::Multi(samples.to_vec(), channels, layout));
+            frames
+        }
+        unsafe extern "C" fn batch_multi_float(
+            data: *const f32,
+            frames: usize,
+            channels: u32,
+            layout: u32,
+        ) -> usize {
+            let samples = unsafe { std::slice::from_raw_parts(data, frames * channels as usize) };
+            BATCHES
+                .lock()
+                .unwrap()
+                .push(Batch::MultiFloat(samples.to_vec(), channels, layout));
+            frames
+        }
+        unsafe extern "C" fn audio_env(command: u32, data: *mut c_void) -> bool {
+            match command {
+                raw::RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_FLOAT => {
+                    let callback =
+                        unsafe { &mut *data.cast::<raw::retro_audio_sample_float_callback>() };
+                    callback.batch = Some(batch_float);
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_MULTI => {
+                    let callback =
+                        unsafe { &mut *data.cast::<raw::retro_audio_sample_multi_callback>() };
+                    callback.batch_int16 = Some(batch_multi);
+                    callback.batch_float = Some(batch_multi_float);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(audio_env);
+        let mut env = Environment { state: &mut state };
+        assert!(env.negotiate_float_audio());
+        assert_eq!(
+            env.negotiate_multichannel_audio(),
+            Some(AudioSampleFormat::Int16 | AudioSampleFormat::Float)
+        );
+
+        let runtime = Runtime { state: &mut state };
+        let surround: Vec<i16> = (1..=12).collect();
+        assert_eq!(runtime.audio_sample_batch_float(&[[0.5, -0.5]]), 1);
+        assert_eq!(
+            runtime.audio_sample_batch_multi(AudioChannelLayout::SURROUND_5_1, &surround),
+            2
+        );
+        assert_eq!(
+            runtime.audio_sample_batch_multi(AudioChannelLayout::SURROUND_5_1, &surround[..7]),
+            0
+        );
+        assert_eq!(
+            runtime.audio_sample_batch_multi_float(AudioChannelLayout::MONO, &[0.25]),
+            1
+        );
+        assert_eq!(
+            *BATCHES.lock().unwrap(),
+            vec![
+                Batch::Float(vec![0.5, -0.5]),
+                Batch::Multi(surround, 6, raw::RETRO_AUDIO_LAYOUT_5_1),
+                Batch::MultiFloat(vec![0.25], 1, raw::RETRO_AUDIO_LAYOUT_MONO),
+            ]
+        );
+
+        state.end_content_session();
+        let runtime = Runtime { state: &mut state };
+        assert_eq!(runtime.audio_sample_batch_float(&[[0.5, -0.5]]), 0);
+        assert_eq!(
+            runtime.audio_sample_batch_multi(AudioChannelLayout::STEREO, &[1, 2]),
+            0
+        );
+        assert_eq!(BATCHES.lock().unwrap().len(), 3);
+
+        let mut env = Environment { state: &mut state };
+        assert!(env.negotiate_float_audio());
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert!(!env.negotiate_float_audio());
+        assert_eq!(env.negotiate_multichannel_audio(), None);
+        let runtime = Runtime { state: &mut state };
+        assert_eq!(runtime.audio_sample_batch_float(&[[0.5, -0.5]]), 0);
+    }
+
+    #[test]
+    fn memory_status_and_exec_mem_follow_the_frontend() {
+        static MAPPINGS: [u8; 2] = [0; 2];
+        static FREED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn memory_env(command: u32, data: *mut c_void) -> bool {
+            match command {
+                raw::RETRO_ENVIRONMENT_GET_MEMORY_STATUS => {
+                    let status = unsafe { &mut *data.cast::<raw::retro_memory_status>() };
+                    status.free = 1 << 30;
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_EXEC_MEM_ALLOC => {
+                    let alloc = unsafe { &mut *data.cast::<raw::retro_exec_mem_alloc>() };
+                    assert_eq!(alloc.version, 1);
+                    if alloc.size > 1 << 20 {
+                        // RetroArch answers a failed allocation this way.
+                        alloc.mode = raw::RETRO_EXEC_MEM_MODE_UNAVAILABLE;
+                        return true;
+                    }
+                    alloc.mode = raw::RETRO_EXEC_MEM_MODE_DUAL_MAP;
+                    if alloc.size > 0 {
+                        alloc.size = alloc.size.next_multiple_of(4096);
+                        alloc.rx = MAPPINGS.as_ptr().cast_mut().cast::<c_void>();
+                        alloc.rw = MAPPINGS
+                            .as_ptr()
+                            .wrapping_add(1)
+                            .cast_mut()
+                            .cast::<c_void>();
+                    }
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_EXEC_MEM_FREE => {
+                    let free = unsafe { *data.cast::<raw::retro_exec_mem_free>() };
+                    FREED.lock().unwrap().push(free.rx as usize);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(memory_env);
+        let mut env = Environment { state: &mut state };
+
+        assert_eq!(
+            env.memory_status(),
+            Some(MemoryStatus {
+                free: Some(1 << 30),
+                total: None,
+            })
+        );
+        assert_eq!(env.exec_mem_mode(), Some(ExecMemMode::DualMap));
+        assert_eq!(env.alloc_exec_mem(0), None);
+        assert_eq!(env.alloc_exec_mem(2 << 20), None);
+        let region = env
+            .alloc_exec_mem(100)
+            .expect("the frontend should allocate");
+        assert_eq!(region.size(), 4096);
+        assert_eq!(region.mode(), ExecMemMode::DualMap);
+        assert_ne!(region.rx(), region.rw());
+        let rx = region.rx().as_ptr() as usize;
+        assert!(env.free_exec_mem(region));
+        assert_eq!(*FREED.lock().unwrap(), vec![rx]);
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert_eq!(env.memory_status(), None);
+        assert_eq!(env.exec_mem_mode(), None);
+        assert_eq!(env.alloc_exec_mem(100), None);
+    }
+
+    #[test]
+    fn hdr_and_display_metadata_send_a_zeroed_versioned_header() {
+        unsafe extern "C" fn metadata_env(command: u32, data: *mut c_void) -> bool {
+            match command {
+                raw::RETRO_ENVIRONMENT_GET_HDR_METADATA => {
+                    let hdr = unsafe { &mut *data.cast::<raw::retro_hdr_metadata>() };
+                    let expected = raw::retro_hdr_metadata {
+                        version: 1,
+                        size: mem::size_of::<raw::retro_hdr_metadata>() as u32,
+                        ..Default::default()
+                    };
+                    if *hdr != expected {
+                        return false;
+                    }
+                    hdr.output_mode = 2;
+                    hdr.source_formats = raw::RETRO_HDR_SOURCE_FORMAT_SCRGB_RGBA16F;
+                    hdr.paper_white_nits = 203.0;
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_GET_DISPLAY_METADATA => {
+                    let display = unsafe { &mut *data.cast::<raw::retro_display_metadata>() };
+                    let expected = raw::retro_display_metadata {
+                        version: 1,
+                        size: mem::size_of::<raw::retro_display_metadata>() as u32,
+                        ..Default::default()
+                    };
+                    if *display != expected {
+                        return false;
+                    }
+                    display.geo.width_mm = 600;
+                    display.hdr.version = 1;
+                    display.hdr.size = mem::size_of::<raw::retro_hdr_metadata>() as u32;
+                    display.hdr.output_mode = 1;
+                    display.caps.supported_eotf_mask = 0b110;
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(metadata_env);
+        let mut env = Environment { state: &mut state };
+
+        let hdr = env.hdr_metadata().expect("the frontend should answer");
+        assert_eq!(hdr.output_mode, HdrOutputMode::LinearRec709);
+        assert_eq!(hdr.source_formats, HdrSourceFormat::ScrgbRgba16f);
+        assert_eq!(hdr.paper_white_nits, 203.0);
+
+        let display = env.display_metadata().expect("the frontend should answer");
+        assert_eq!(display.geometry.width_mm, Some(600));
+        assert_eq!(display.hdr.output_mode, HdrOutputMode::PqRec2020);
+        assert_eq!(
+            display.caps.supported_eotfs,
+            DisplayEotf::Pq | DisplayEotf::Hlg
+        );
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert_eq!(env.hdr_metadata(), None);
+        assert_eq!(env.display_metadata(), None);
+    }
+
+    #[test]
+    fn video_views_reach_the_frontend_and_lent_buffers_end_when_taken() {
+        type CapturedScreen = (Option<String>, u32, u32, Option<(usize, u32, u32)>);
+
+        #[derive(Default)]
+        struct CapturedMap {
+            views: Vec<raw::retro_video_view>,
+            flags: u32,
+            screens: Vec<CapturedScreen>,
+        }
+
+        static MAPS: Mutex<Vec<CapturedMap>> = Mutex::new(Vec::new());
+        static LEFT_OUT: Mutex<u32> = Mutex::new(0);
+        static LENT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn views_env(command: u32, data: *mut c_void) -> bool {
+            match command {
+                raw::RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS => {
+                    unsafe {
+                        *data.cast::<u32>() = raw::RETRO_VIDEO_VIEWS_STATUS_PRESENTS
+                            | raw::RETRO_VIDEO_VIEWS_STATUS_SCREENS
+                            | raw::RETRO_VIDEO_VIEWS_STATUS_IMAGES
+                            | 1 << 20;
+                    }
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_SET_VIDEO_VIEWS => {
+                    let map = unsafe { &mut *data.cast::<raw::retro_video_views>() };
+                    let views = if map.num_views == 0 {
+                        Vec::new()
+                    } else {
+                        unsafe { std::slice::from_raw_parts(map.views, map.num_views as usize) }
+                            .to_vec()
+                    };
+                    let screens = if map.num_screens == 0 {
+                        &[][..]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(map.screens, map.num_screens as usize) }
+                    };
+                    let screens = screens
+                        .iter()
+                        .map(|screen| {
+                            let name = (!screen.name.is_null()).then(|| {
+                                unsafe { CStr::from_ptr(screen.name) }
+                                    .to_string_lossy()
+                                    .into_owned()
+                            });
+                            let image = (!screen.image.is_null()).then(|| {
+                                let image = unsafe { &*screen.image };
+                                (image.data as usize, image.serial, image.format)
+                            });
+                            (name, screen.show, screen.swap_with, image)
+                        })
+                        .collect();
+                    MAPS.lock().unwrap().push(CapturedMap {
+                        views,
+                        flags: map.flags,
+                        screens,
+                    });
+                    map.recommended_view_width = 1832;
+                    map.recommended_view_height = 1920;
+                    unsafe { *map.screens_left_out = *LEFT_OUT.lock().unwrap() };
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_GET_VIDEO_SCREEN_BUFFER => {
+                    let request = unsafe { &mut *data.cast::<raw::retro_video_screen_buffer>() };
+                    request.pitch = request.width as usize * 4 + 8;
+                    let pixels = vec![0xAAu8; request.pitch * request.height as usize];
+                    request.data = Box::leak(pixels.into_boxed_slice()).as_mut_ptr().cast();
+                    LENT.lock().unwrap().push(request.data as usize);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(views_env);
+        let mut env = Environment { state: &mut state };
+
+        assert_eq!(
+            env.video_views_status(),
+            VideoViewsStatus::Presents | VideoViewsStatus::Screens | VideoViewsStatus::Images
+        );
+
+        let mut buffer = env
+            .video_screen_buffer(1, 2, 2, VideoScreenFormat::Xrgb8888)
+            .expect("the frontend should lend");
+        assert_eq!(buffer.pitch(), 16);
+        {
+            let mut pixels = buffer.pixels().expect("the lend is open");
+            assert_eq!(pixels.len(), 16 + 8);
+            assert!(pixels.iter().all(|&byte| byte == 0));
+            pixels.fill(0x55);
+        }
+
+        let views = [VideoView::new(0, 0, 0, 256, 192).with_aspect_ratio(4.0 / 3.0)];
+        let main = VideoScreen {
+            name: Some(c"Main"),
+            ..Default::default()
+        };
+        fn over(buffer: &VideoScreenBuffer, serial: u32) -> VideoScreen<'_> {
+            VideoScreen {
+                show: VideoScreenShow::Over,
+                swap_with: Some(0),
+                image: Some(VideoScreenImage::lent(buffer, serial)),
+                ..Default::default()
+            }
+        }
+
+        let accepted = env
+            .set_video_views(&VideoViews {
+                views: &views,
+                screens: Some(&[main, over(&buffer, 1)]),
+                ..Default::default()
+            })
+            .expect("the map is accepted");
+        assert_eq!(accepted.recommended_view_size, Some((1832, 1920)));
+        assert!(!buffer.is_lent());
+        assert!(buffer.pixels().is_none());
+        {
+            let maps = MAPS.lock().unwrap();
+            let sent = maps.last().unwrap();
+            assert_eq!(
+                sent.views,
+                vec![raw::retro_video_view {
+                    width: 256,
+                    height: 192,
+                    aspect_ratio: 4.0 / 3.0,
+                    ..Default::default()
+                }]
+            );
+            assert_eq!(sent.flags, raw::RETRO_VIDEO_VIEWS_FLAG_SCREENS);
+            let lent = *LENT.lock().unwrap().last().unwrap();
+            assert_eq!(
+                sent.screens,
+                vec![
+                    (Some("Main".to_owned()), 0, 0, None),
+                    (
+                        None,
+                        raw::RETRO_VIDEO_SCREEN_SHOW_OVER,
+                        1,
+                        Some((lent, 1, 1))
+                    ),
+                ]
+            );
+        }
+
+        // A screen left out keeps its lend; asking again for it ends it.
+        *LEFT_OUT.lock().unwrap() = 0b10;
+        let kept = env
+            .video_screen_buffer(1, 2, 2, VideoScreenFormat::Xrgb8888)
+            .unwrap();
+        let accepted = env
+            .set_video_views(&VideoViews {
+                views: &views,
+                screens: Some(&[main, over(&kept, 2)]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(accepted.left_out(1));
+        assert!(kept.is_lent());
+        let replacement = env
+            .video_screen_buffer(1, 2, 2, VideoScreenFormat::Xrgb8888)
+            .unwrap();
+        assert!(!kept.is_lent());
+
+        // Maps the library cannot send never reach the frontend.
+        let sent_maps = MAPS.lock().unwrap().len();
+        let too_many = [VideoView::new(0, 0, 0, 1, 1); VideoViews::MAX_VIEWS + 1];
+        assert_eq!(
+            env.set_video_views(&VideoViews {
+                views: &too_many,
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(
+            env.set_video_views(&VideoViews {
+                views: &views,
+                screens: Some(&[over(&replacement, 3)]),
+                ..Default::default()
+            }),
+            None,
+            "a buffer lent for screen 1 cannot go on screen 0"
+        );
+        assert_eq!(MAPS.lock().unwrap().len(), sent_maps);
+
+        // Content unload ends every lend.
+        state.forget_content_resources();
+        assert!(!replacement.is_lent());
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert!(env.video_views_status().is_empty());
+        assert_eq!(env.set_video_views(&VideoViews::default()), None);
+        assert!(
+            env.video_screen_buffer(0, 2, 2, VideoScreenFormat::Xrgb8888)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vr_queries_read_the_frontend_sample() {
+        unsafe extern "C" fn vr_env(command: u32, data: *mut c_void) -> bool {
+            match command {
+                raw::RETRO_ENVIRONMENT_GET_VR_FRAME_STATE => {
+                    let state = unsafe { &mut *data.cast::<raw::retro_vr_frame_state>() };
+                    state.eyes[0].position = [-0.032, 1.6, 0.0];
+                    state.eyes[1].fov_tan = [1.0, 0.9, 0.8, 1.1];
+                    state.flags = raw::RETRO_VR_FRAME_RECENTERED;
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_GET_VR_HEAD_POSE => {
+                    let pose = unsafe { &mut *data.cast::<raw::retro_vr_head_pose>() };
+                    pose.orientation = [0.0, 0.0, 0.0, 1.0];
+                    pose.flags = raw::RETRO_VR_HEAD_POSE_ORIENTATION_VALID;
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_GET_VR_CONTROLLER_POSES => {
+                    let poses = unsafe { &mut *data.cast::<raw::retro_vr_controller_poses>() };
+                    let left = &mut poses.hands[0];
+                    left.interaction_profile =
+                        c"/interaction_profiles/htc/vive_controller".as_ptr();
+                    left.flags = raw::RETRO_VR_HAND_ACTIVE;
+                    left.grip.position = [-0.2, 1.0, -0.3];
+                    left.grip.flags =
+                        raw::RETRO_VR_POSE_POSITION_VALID | raw::RETRO_VR_POSE_POSITION_TRACKED;
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(vr_env);
+        let mut env = Environment { state: &mut state };
+
+        let frame = env.vr_frame_state().expect("the frontend should answer");
+        assert_eq!(frame.events, VrFrameEvent::Recentered);
+        assert_eq!(frame.left.position, [-0.032, 1.6, 0.0]);
+        assert_eq!(frame.right.fov.down, 1.1);
+
+        let head = env.vr_head_pose().expect("the frontend should answer");
+        assert_eq!(head.orientation, Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(head.position, None);
+
+        let hands = env
+            .vr_controller_poses()
+            .expect("the frontend should answer");
+        let left = hands.left.expect("left hand is active");
+        assert_eq!(
+            left.interaction_profile.as_deref(),
+            Some("/interaction_profiles/htc/vive_controller")
+        );
+        assert_eq!(left.grip.position, Some([-0.2, 1.0, -0.3]));
+        assert!(left.grip.position_tracked);
+        assert_eq!(left.joints, None);
+        assert_eq!(hands.right, None);
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert_eq!(env.vr_frame_state(), None);
+        assert_eq!(env.vr_head_pose(), None);
+        assert_eq!(env.vr_controller_poses(), None);
+    }
+
+    #[test]
+    fn video_decoder_negotiates_its_version_and_maps_frontend_results() {
+        static ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        static ABANDONED: Mutex<Option<(usize, u64, u64)>> = Mutex::new(None);
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Default)]
+        struct FakeDecoder {
+            y: [u8; 8],
+            chroma: [u8; 2],
+            busy: bool,
+            drained: bool,
+        }
+
+        fn fill(decoder: &FakeDecoder, frame: &mut raw::retro_video_decode_frame) {
+            frame.planes = [
+                decoder.y.as_ptr(),
+                decoder.chroma.as_ptr(),
+                decoder.chroma.as_ptr(),
+            ];
+            frame.strides = [4, 2, 2];
+            frame.width = 4;
+            frame.height = 2;
+        }
+
+        unsafe extern "C" fn open() -> *mut c_void {
+            let decoder = FakeDecoder {
+                y: [16, 17, 18, 19, 20, 21, 22, 23],
+                chroma: [128, 129],
+                ..Default::default()
+            };
+            Box::into_raw(Box::new(decoder)).cast()
+        }
+        unsafe extern "C" fn decode(
+            decoder: *mut c_void,
+            data: *const u8,
+            size: usize,
+            frame: *mut raw::retro_video_decode_frame,
+        ) -> i32 {
+            let decoder = unsafe { &mut *decoder.cast::<FakeDecoder>() };
+            let access_unit = unsafe { std::slice::from_raw_parts(data, size) };
+            match access_unit.first() {
+                None => -1,
+                Some(0) => 0,
+                Some(0xB) if !decoder.busy => {
+                    decoder.busy = true;
+                    2
+                }
+                Some(_) => {
+                    fill(decoder, unsafe { &mut *frame });
+                    1
+                }
+            }
+        }
+        unsafe extern "C" fn drain(
+            decoder: *mut c_void,
+            frame: *mut raw::retro_video_decode_frame,
+        ) -> i32 {
+            let decoder = unsafe { &mut *decoder.cast::<FakeDecoder>() };
+            if std::mem::replace(&mut decoder.drained, true) {
+                return 0;
+            }
+            fill(decoder, unsafe { &mut *frame });
+            1
+        }
+        unsafe extern "C" fn close(decoder: *mut c_void) {
+            drop(unsafe { Box::from_raw(decoder.cast::<FakeDecoder>()) });
+            CLOSED.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn decode_ex(
+            _decoder: *mut c_void,
+            _data: *const u8,
+            _size: usize,
+            frame: *mut raw::retro_video_decode_frame,
+            flags: u32,
+        ) -> i32 {
+            if flags != raw::RETRO_VIDEO_DECODE_DEFER_PLANES {
+                return -1;
+            }
+            let frame = unsafe { &mut *frame };
+            frame.width = 4;
+            frame.height = 2;
+            frame.hardware = true;
+            1
+        }
+        unsafe extern "C" fn get_frame(
+            decoder: *mut c_void,
+            frame: *mut raw::retro_video_decode_frame,
+        ) -> i32 {
+            fill(unsafe { &*decoder.cast::<FakeDecoder>() }, unsafe {
+                &mut *frame
+            });
+            1
+        }
+        unsafe extern "C" fn get_gpu_frame(
+            decoder: *mut c_void,
+            frame: *mut raw::retro_video_decode_gpu_frame,
+        ) -> i32 {
+            let frame = unsafe { &mut *frame };
+            frame.api = raw::RETRO_VIDEO_DECODE_GPU_VULKAN;
+            frame.image = 0x1234;
+            frame.done = 7;
+            frame.done_value = 3;
+            frame.abandon = Some(abandon);
+            frame.owner = decoder;
+            1
+        }
+        unsafe extern "C" fn abandon(owner: *mut c_void, done: u64, done_value: u64) {
+            *ABANDONED.lock().unwrap() = Some((owner as usize, done, done_value));
+        }
+        unsafe extern "C" fn decode_env(command: u32, data: *mut c_void) -> bool {
+            if command != raw::RETRO_ENVIRONMENT_GET_VIDEO_DECODE_INTERFACE {
+                return false;
+            }
+            let interface = unsafe { &mut *data.cast::<raw::retro_video_decode_interface>() };
+            ASKED.lock().unwrap().push(interface.interface_version);
+            if interface.interface_version > 3 {
+                return false;
+            }
+            interface.open = Some(open);
+            interface.decode = Some(decode);
+            interface.drain = Some(drain);
+            interface.close = Some(close);
+            interface.decode_ex = Some(decode_ex);
+            interface.get_frame = Some(get_frame);
+            interface.get_gpu_frame = Some(get_gpu_frame);
+            true
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(decode_env);
+        let mut env = Environment { state: &mut state };
+        let interface = env.video_decode_interface().expect("version 3 is accepted");
+        assert_eq!(interface.version(), 3);
+        assert_eq!(*ASKED.lock().unwrap(), [4, 3]);
+
+        let mut decoder = interface.open().expect("the frontend opens a decoder");
+        let frame = decoder.decode(&[1]).expect("a picture").expect("ready now");
+        assert_eq!((frame.width, frame.height, frame.hardware), (4, 2, false));
+        assert_eq!(frame.y.data, [16, 17, 18, 19, 20, 21, 22, 23]);
+        assert_eq!(frame.cb.data, [128, 129]);
+        assert_eq!(frame.cr.stride, 2);
+
+        assert_eq!(decoder.decode(&[0]), Ok(None));
+        assert_eq!(decoder.decode(&[]), Err(VideoDecodeError::Failed));
+        let busy = [0xB];
+        assert_eq!(decoder.decode(&busy), Err(VideoDecodeError::Busy));
+        assert!(matches!(decoder.decode(&busy), Ok(Some(_))));
+        assert!(matches!(decoder.drain(), Ok(Some(_))));
+        assert_eq!(decoder.drain(), Ok(None));
+
+        assert_eq!(
+            decoder.decode_deferred(&[1]),
+            Ok(Some(VideoDecodePicture {
+                width: 4,
+                height: 2,
+                hardware: true,
+            }))
+        );
+        assert_eq!(decoder.frame().map(|frame| frame.y.data[7]), Ok(23));
+        assert_eq!(decoder.drain_deferred(), Err(VideoDecodeError::Unsupported));
+        let lease = decoder.gpu_frame().expect("a lease");
+        assert_eq!(lease.api, Some(VideoDecodeGpuApi::Vulkan));
+        assert_eq!(lease.image, 0x1234);
+        lease.abandon();
+        let (owner, done, done_value) = ABANDONED.lock().unwrap().expect("abandoned");
+        assert_ne!(owner, 0);
+        assert_eq!((done, done_value), (7, 3));
+
+        assert!(!decoder.set_tag(9));
+        assert_eq!(decoder.tag(), None);
+        drop(decoder);
+        assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert!(env.video_decode_interface().is_none());
+    }
+
+    #[test]
+    fn upscaler_inputs_outlive_the_call_that_sets_them() {
+        static SET: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn get_request(
+            _handle: *mut c_void,
+            request: *mut raw::retro_hw_upscaler_request,
+        ) -> bool {
+            let request = unsafe { &mut *request };
+            request.output_width = 1920;
+            request.render_width = 1280;
+            request.mip_bias = -1.585;
+            true
+        }
+        unsafe extern "C" fn set_inputs(
+            _handle: *mut c_void,
+            inputs: *const raw::retro_hw_upscaler_inputs,
+        ) {
+            SET.lock().unwrap().push(inputs as usize);
+        }
+        unsafe extern "C" fn upscaler_env(command: u32, data: *mut c_void) -> bool {
+            if command != raw::RETRO_ENVIRONMENT_GET_HW_RENDER_UPSCALER_INTERFACE {
+                return false;
+            }
+            let interface = Box::leak(Box::new(raw::retro_hw_render_upscaler_interface {
+                interface_version: raw::RETRO_HW_RENDER_UPSCALER_INTERFACE_VERSION,
+                handle: ptr::null_mut(),
+                get_request: Some(get_request),
+                set_inputs: Some(set_inputs),
+            }));
+            unsafe {
+                *data.cast::<*const raw::retro_hw_render_upscaler_interface>() = interface;
+            }
+            true
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(upscaler_env);
+        let mut env = Environment { state: &mut state };
+        let mut upscaler = env.hw_render_upscaler().expect("an upscaler");
+        let request = upscaler.request().expect("a request");
+        assert_eq!((request.output_width, request.render_width), (1920, 1280));
+        assert_eq!(request.mip_bias, -1.585);
+
+        let depth = HwUpscalerImage {
+            image: 9,
+            ..Default::default()
+        };
+        upscaler.set_inputs(Some(&HwUpscalerInputs {
+            jitter: [0.5, 0.0],
+            ..HwUpscalerInputs::new(HwUpscalerImage::default(), depth)
+        }));
+        let mut env = Environment { state: &mut state };
+        env.hw_render_upscaler()
+            .expect("an upscaler")
+            .set_inputs(Some(&HwUpscalerInputs {
+                flags: HwUpscalerFlag::Reset.into(),
+                ..HwUpscalerInputs::new(HwUpscalerImage::default(), depth)
+            }));
+        let set = SET.lock().unwrap().clone();
+        assert_eq!(set.len(), 2);
+        // The frontend reads the pointer it holds at the video refresh: the
+        // second call's inputs are there, at the first call's address.
+        assert_eq!(set[0], set[1]);
+        let held = unsafe { *(set[1] as *const raw::retro_hw_upscaler_inputs) };
+        assert_eq!(held.flags, raw::RETRO_HW_UPSCALER_RESET);
+        assert_eq!((held.depth.image, held.jitter_x), (9, 0.0));
+
+        let mut env = Environment { state: &mut state };
+        env.hw_render_upscaler()
+            .expect("an upscaler")
+            .set_inputs(None);
+        assert_eq!(SET.lock().unwrap().last(), Some(&0));
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert!(env.hw_render_upscaler().is_none());
+    }
+
+    #[test]
+    fn shared_contexts_end_with_the_hardware_context() {
+        static CALLS: Mutex<Vec<(&str, bool)>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn create() -> *mut raw::retro_hw_shared_context {
+            CALLS.lock().unwrap().push(("create", true));
+            Box::into_raw(Box::new(0u8)).cast()
+        }
+        unsafe extern "C" fn make_current(
+            _context: *mut raw::retro_hw_shared_context,
+            current: bool,
+        ) -> bool {
+            CALLS.lock().unwrap().push(("make_current", current));
+            true
+        }
+        unsafe extern "C" fn destroy(context: *mut raw::retro_hw_shared_context) {
+            drop(unsafe { Box::from_raw(context.cast::<u8>()) });
+            CALLS.lock().unwrap().push(("destroy", true));
+        }
+        unsafe extern "C" fn shared_env(command: u32, data: *mut c_void) -> bool {
+            if command != raw::RETRO_ENVIRONMENT_GET_HW_SHARED_CONTEXT_INTERFACE {
+                return false;
+            }
+            let interface = Box::leak(Box::new(raw::retro_hw_shared_context_interface {
+                interface_version: raw::RETRO_HW_SHARED_CONTEXT_INTERFACE_VERSION,
+                create: Some(create),
+                make_current: Some(make_current),
+                destroy: Some(destroy),
+            }));
+            unsafe {
+                *data.cast::<*const raw::retro_hw_shared_context_interface>() = interface;
+            }
+            true
+        }
+        fn take_calls() -> Vec<(&'static str, bool)> {
+            std::mem::take(&mut *CALLS.lock().unwrap())
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(shared_env);
+        let mut env = Environment { state: &mut state };
+        let interface = env.hw_shared_context_interface().expect("an interface");
+        let mut worker_context = interface.create().expect("a context");
+        let other_thread = interface.clone();
+        assert!(
+            std::thread::spawn(move || other_thread.create().is_none())
+                .join()
+                .unwrap()
+        );
+
+        // Made current on a worker, and none current when the guard drops.
+        let mut worker_context = std::thread::spawn(move || {
+            drop(worker_context.make_current().expect("current"));
+            worker_context
+        })
+        .join()
+        .unwrap();
+        // A forgotten guard leaves the context current: it is not made
+        // current again or destroyed.
+        let mut forgotten = interface.create().expect("a context");
+        std::mem::forget(forgotten.make_current().expect("current"));
+        assert!(forgotten.make_current().is_none());
+        drop(forgotten);
+        drop(interface.create().expect("a context"));
+        assert_eq!(
+            take_calls(),
+            [
+                ("create", true),
+                ("make_current", true),
+                ("make_current", false),
+                ("create", true),
+                ("make_current", true),
+                ("create", true),
+                ("destroy", true),
+            ]
+        );
+
+        // Once the hardware context ends, nothing reaches the frontend.
+        state.forget_content_resources();
+        assert!(worker_context.make_current().is_none());
+        assert!(interface.create().is_none());
+        drop(worker_context);
+        assert_eq!(take_calls(), []);
+
+        // A new interface gets a new life.
+        let mut env = Environment { state: &mut state };
+        let interface = env.hw_shared_context_interface().expect("an interface");
+        drop(interface.create().expect("a context"));
+        assert_eq!(take_calls(), [("create", true), ("destroy", true)]);
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert!(env.hw_shared_context_interface().is_none());
+    }
+
+    #[test]
+    fn calendar_clock_reads_times_and_zone_and_honours_a_held_clock() {
+        unsafe extern "C" fn start_time(time: *mut raw::retro_calendar_time) -> bool {
+            let time = unsafe { &mut *time };
+            time.sec = 1_000;
+            time.nsec = 250;
+            time.utc_offset = 3_600;
+            true
+        }
+        unsafe extern "C" fn held_clock(_time: *mut raw::retro_calendar_time) -> bool {
+            false
+        }
+        unsafe extern "C" fn get_zone(zone: *mut raw::retro_calendar_zone) -> bool {
+            let zone = unsafe { &mut *zone };
+            zone.standard_offset = 3_600;
+            for (slot, byte) in zone.name.iter_mut().zip(b"Africa/Lagos\0") {
+                *slot = *byte as _;
+            }
+            true
+        }
+        unsafe extern "C" fn calendar_env(command: u32, data: *mut c_void) -> bool {
+            if command != raw::RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE {
+                return false;
+            }
+            let interface = unsafe { &mut *data.cast::<raw::retro_calendar_time_interface>() };
+            if interface.interface_version != raw::RETRO_CALENDAR_TIME_INTERFACE_VERSION {
+                return false;
+            }
+            interface.get_start_time = Some(start_time);
+            interface.get_current_time = Some(held_clock);
+            interface.get_zone = Some(get_zone);
+            true
+        }
+
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(calendar_env);
+        let mut env = Environment { state: &mut state };
+        let clock = env.calendar_time_interface().expect("a calendar clock");
+        assert_eq!(clock.version(), 1);
+        let start = clock.start_time().expect("a start time");
+        assert_eq!(start.time, UnixTime::new(1_000, 250));
+        assert_eq!(start.local(), UnixTime::new(4_600, 250));
+        assert_eq!(clock.current_time(), None);
+        assert_eq!(
+            clock.zone(),
+            Some(CalendarZone {
+                standard_offset: 3_600,
+                name: Some("Africa/Lagos".to_owned()),
+            })
+        );
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert!(env.calendar_time_interface().is_none());
+    }
+
+    #[test]
+    fn link_calls_reach_the_frontend_only_where_libretro_allows_them() {
+        static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static PORTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+        fn record(call: String) {
+            CALLS.lock().unwrap().push(call);
+        }
+        fn take_calls() -> Vec<String> {
+            std::mem::take(&mut *CALLS.lock().unwrap())
+        }
+        unsafe extern "C" fn attach(
+            port: u32,
+            protocol_id: *const c_char,
+            clock_rate: u64,
+        ) -> *mut raw::retro_link_port_t {
+            let protocol = unsafe { CStr::from_ptr(protocol_id) }.to_str().unwrap();
+            record(format!("attach {port} {protocol} {clock_rate}"));
+            if protocol == "gb-sio" {
+                ptr::without_provenance_mut(0x100 + port as usize)
+            } else {
+                ptr::null_mut()
+            }
+        }
+        unsafe extern "C" fn detach(handle: *mut raw::retro_link_port_t) {
+            record(format!("detach {:#x}", handle.addr()));
+        }
+        unsafe extern "C" fn peers(handle: *mut raw::retro_link_port_t, count: *mut u32) -> i32 {
+            record(format!("peers {:#x}", handle.addr()));
+            unsafe { *count = 2 };
+            1
+        }
+        unsafe extern "C" fn send(
+            handle: *mut raw::retro_link_port_t,
+            tick: u64,
+            to: u32,
+            buf: *const c_void,
+            len: usize,
+        ) -> bool {
+            let payload = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
+            record(format!("send {:#x} {tick} {to} {payload:?}", handle.addr()));
+            true
+        }
+        // One message, "hi", landing at tick 40 from index 0.
+        unsafe extern "C" fn recv(
+            _handle: *mut raw::retro_link_port_t,
+            tick: *mut u64,
+            from: *mut u32,
+            buf: *mut c_void,
+            len: *mut usize,
+        ) -> bool {
+            if buf.is_null() {
+                record("discard".to_owned());
+                return true;
+            }
+            let capacity = unsafe { *len };
+            record(format!("recv {capacity}"));
+            if capacity < 2 {
+                unsafe { *len = 2 };
+                return false;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(b"hi".as_ptr(), buf.cast::<u8>(), 2);
+                (*tick, *from, *len) = (40, 0, 2);
+            }
+            true
+        }
+        unsafe extern "C" fn peek(
+            _handle: *mut raw::retro_link_port_t,
+            tick: *mut u64,
+            from: *mut u32,
+            len: *mut usize,
+        ) -> *const c_void {
+            unsafe { (*tick, *from, *len) = (40, 0, 2) };
+            b"hi".as_ptr().cast()
+        }
+        unsafe extern "C" fn advance(
+            handle: *mut raw::retro_link_port_t,
+            local_tick: u64,
+            safe_tick: u64,
+            request_tick: u64,
+            wake_flags: *mut u32,
+        ) -> u64 {
+            record(format!(
+                "advance {:#x} {local_tick} {safe_tick} {request_tick}",
+                handle.addr()
+            ));
+            unsafe { *wake_flags = raw::RETRO_LINK_WAKE_TOPOLOGY };
+            request_tick.min(safe_tick)
+        }
+        unsafe extern "C" fn advance_multi(waits: *const *mut raw::retro_link_wait, count: u32) {
+            record(format!("advance_multi {count}"));
+            for &wait in unsafe { std::slice::from_raw_parts(waits, count as usize) } {
+                let wait = unsafe { &mut *wait };
+                assert_ne!(wait.wake_flags, raw::RETRO_LINK_WAKE_NONE);
+                (wait.grant, wait.wake_flags) = (wait.request_tick, raw::RETRO_LINK_WAKE_MESSAGE);
+            }
+        }
+        unsafe extern "C" fn link_env(command: u32, data: *mut c_void) -> bool {
+            if command != raw::RETRO_ENVIRONMENT_GET_LINK_INTERFACE {
+                return false;
+            }
+            let interface = unsafe { &mut *data.cast::<raw::retro_link_interface>() };
+            assert_eq!(interface.flags, 0);
+            let ports = (!interface.ports.is_null()).then(|| {
+                (0..)
+                    .map(|index| unsafe { *interface.ports.add(index) })
+                    .take_while(|info| !info.is_null())
+                    .map(|info| {
+                        let info = unsafe { &*info };
+                        let protocol = unsafe { CStr::from_ptr(info.protocol_id) };
+                        format!("{} {protocol:?} {}", info.port, info.max_ports)
+                    })
+                    .collect()
+            });
+            *PORTS.lock().unwrap() = ports;
+            *interface = raw::retro_link_interface {
+                interface_version: 1,
+                attach: Some(attach),
+                detach: Some(detach),
+                peers: Some(peers),
+                send_msg: Some(send),
+                recv_msg: Some(recv),
+                advance: Some(advance),
+                advance_multi: Some(advance_multi),
+                peek: Some(peek),
+                ..*interface
+            };
+            true
+        }
+
+        // Ports from before a deinit would dangle.
+        let _serial = serial_test_guard();
+        let rate = std::num::NonZeroU64::new(8_192).unwrap();
+        let mut state = CoreState::default();
+        state.callbacks.environment = Some(link_env);
+        let mut env = Environment { state: &mut state };
+        let cable = LinkPortInfo {
+            max_ports: std::num::NonZeroU8::new(2),
+            ..LinkPortInfo::new(0, LinkProtocol::GB_SIO, rate)
+        };
+        let link = env.link_interface(Some(&[cable])).expect("a link");
+        assert_eq!(link.version(), 1);
+        assert_eq!(
+            PORTS.lock().unwrap().take(),
+            Some(vec![r#"0 "gb-sio" 2"#.to_owned()])
+        );
+        env.link_interface(None).expect("a link");
+        assert_eq!(PORTS.lock().unwrap().take(), None);
+
+        // Outside an entry point nothing reaches the frontend.
+        assert_eq!(link.attach(0, LinkProtocol::GB_SIO, rate), None);
+        assert_eq!(take_calls(), Vec::<String>::new());
+
+        let detached = LinkGrant {
+            until: None,
+            wakes: LinkWake::Detached.into(),
+        };
+        let port = {
+            let _load = StateHolderMark::enter("retro_load_game");
+            let port = link.attach(0, LinkProtocol::GB_SIO, rate).expect("a port");
+            assert_eq!(link.attach(1, LinkProtocol::GBC_IR, rate), None);
+            assert_eq!(link.peers(port), Some(LinkPeers { index: 1, count: 2 }));
+            // Advancing waits for `run`.
+            assert_eq!(link.advance(port, LinkTicks::default()), detached);
+            port
+        };
+        assert_eq!(
+            take_calls(),
+            [
+                "attach 0 gb-sio 8192",
+                "attach 1 gbc-ir 8192",
+                "peers 0x100"
+            ]
+        );
+
+        {
+            let _run = StateHolderMark::enter("retro_run");
+            let ticks = LinkTicks {
+                local_tick: 10,
+                safe_tick: 30,
+                request_tick: 50,
+            };
+            assert_eq!(
+                link.advance(port, ticks),
+                LinkGrant {
+                    until: Some(30),
+                    wakes: LinkWake::Topology.into(),
+                }
+            );
+            assert!(link.send(port, 30, LinkTarget::Broadcast, b"ping"));
+            assert_eq!(
+                link.peek(port),
+                Some(LinkPending {
+                    landing_tick: 40,
+                    from: 0,
+                    len: 2,
+                })
+            );
+            assert_eq!(
+                link.recv(port, &mut [0; 1]),
+                Err(LinkRecvError::BufferTooSmall { needed: 2 })
+            );
+            let mut buf = [0; LinkInterface::MAX_PAYLOAD];
+            assert_eq!(
+                link.recv(port, &mut buf),
+                Ok(Some(LinkMessage {
+                    landing_tick: 40,
+                    from: 0,
+                    payload: b"hi",
+                }))
+            );
+            assert!(link.discard(port));
+            // More entries than the stack holds.
+            let mut waits: Vec<_> = (0..10)
+                .map(|request_tick| {
+                    LinkWait::new(
+                        port,
+                        LinkTicks {
+                            request_tick,
+                            ..LinkTicks::default()
+                        },
+                    )
+                })
+                .collect();
+            link.advance_multi(&mut waits);
+            for (request_tick, wait) in (0..).zip(&waits) {
+                assert_eq!(wait.grant().until, Some(request_tick));
+                assert_eq!(wait.grant().wakes, LinkWake::Message);
+            }
+            link.detach(port);
+        }
+        assert_eq!(
+            take_calls(),
+            [
+                "advance 0x100 10 30 50",
+                "send 0x100 30 255 [112, 105, 110, 103]",
+                "recv 1",
+                "recv 4096",
+                "discard",
+                "advance_multi 10",
+                "detach 0x100",
+            ]
+        );
+
+        // After deinit the old interface calls nothing, and a new one gets
+        // the old port as null, a port that is not attached.
+        link::end_link_interfaces();
+        {
+            let _run = StateHolderMark::enter("retro_run");
+            assert_eq!(link.advance(port, LinkTicks::default()), detached);
+            let mut env = Environment { state: &mut state };
+            env.link_interface(None).expect("a link").detach(port);
+        }
+        assert_eq!(take_calls(), ["detach 0x0"]);
+
+        state.callbacks.environment = Some(vfs_env);
+        let mut env = Environment { state: &mut state };
+        assert!(env.link_interface(None).is_none());
+    }
+
+    #[test]
+    fn savestate_release_callback_registers_lifetime_and_dispatches_states() {
+        static LIFETIME: Mutex<Option<raw::retro_savestate_lifetime>> = Mutex::new(None);
+
+        unsafe extern "C" fn lifetime_env(command: u32, data: *mut c_void) -> bool {
+            match command {
+                raw::RETRO_ENVIRONMENT_SET_SAVESTATE_LIFETIME => {
+                    *LIFETIME.lock().unwrap() =
+                        Some(unsafe { *data.cast::<raw::retro_savestate_lifetime>() });
+                    true
+                }
+                raw::RETRO_ENVIRONMENT_GET_EXECUTION_PHASE => {
+                    unsafe { *data.cast::<i32>() = raw::retro_execution_phase::Replay as i32 };
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        struct ManagedSavestateCore {
+            released: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl Core for ManagedSavestateCore {
+            fn system_info(&self) -> SystemInfo {
+                SystemInfo::new("managed-savestate-test-core", "0.0.0")
+            }
+
+            fn av_info(&self) -> SystemAvInfo {
+                SystemAvInfo::default()
+            }
+
+            fn run(&mut self, _runtime: &mut Runtime<'_>) {}
+
+            fn configure_events(&mut self, events: &mut CoreEventConfig<Self>) {
+                events.set_savestate_release_callback(Self::release);
+            }
+        }
+
+        impl ManagedSavestateCore {
+            fn release(&mut self, state: &[u8]) {
+                self.released.lock().unwrap().push(state.to_vec());
+            }
+        }
+
+        let _guard = serial_test_guard();
+        let released = Arc::new(Mutex::new(Vec::new()));
+        install_global_test_core(ManagedSavestateCore {
+            released: Arc::clone(&released),
+        });
+
+        __private::retro_set_environment(Some(lifetime_env));
+
+        let lifetime = LIFETIME
+            .lock()
+            .unwrap()
+            .expect("the savestate lifetime should be registered");
+        assert_eq!(lifetime.version, raw::RETRO_SAVESTATE_LIFETIME_VERSION);
+        let release = lifetime.release.expect("release should be set");
+        let state = [1u8, 2, 3];
+        unsafe { release(state.as_ptr().cast::<c_void>(), state.len()) };
+        unsafe { release(ptr::null(), 0) };
+        assert_eq!(*released.lock().unwrap(), vec![vec![1, 2, 3], vec![]]);
+
+        let phase = with_test_state(|state| Environment { state }.execution_phase());
+        assert_eq!(phase, Some(ExecutionPhase::Replay));
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn serialization_receives_the_frontend_savestate_context() {
+        static CONTEXT: Mutex<Option<i32>> = Mutex::new(None);
+
+        unsafe extern "C" fn context_env(command: u32, data: *mut c_void) -> bool {
+            match (command, *CONTEXT.lock().unwrap()) {
+                (raw::RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, Some(context)) => {
+                    unsafe { *data.cast::<i32>() = context };
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        struct ContextRecordingCore {
+            contexts: Arc<Mutex<Vec<(&'static str, SavestateContext)>>>,
+        }
+
+        impl ContextRecordingCore {
+            fn record(&self, call: &'static str, context: SavestateContext) {
+                self.contexts.lock().unwrap().push((call, context));
+            }
+        }
+
+        impl Core for ContextRecordingCore {
+            fn system_info(&self) -> SystemInfo {
+                SystemInfo::new("savestate-context-test-core", "0.0.0")
+            }
+
+            fn av_info(&self) -> SystemAvInfo {
+                SystemAvInfo::default()
+            }
+
+            fn run(&mut self, _runtime: &mut Runtime<'_>) {}
+
+            fn serialize_size_for(&self, context: SavestateContext) -> usize {
+                self.record("size", context);
+                4
+            }
+
+            fn serialize_for(&self, context: SavestateContext, data: &mut [u8]) -> bool {
+                self.record("save", context);
+                data.fill(7);
+                true
+            }
+
+            fn unserialize_for(&mut self, context: SavestateContext, data: &[u8]) -> bool {
+                self.record("load", context);
+                data == [7; 4]
+            }
+        }
+
+        let _guard = serial_test_guard();
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        install_global_test_core(ContextRecordingCore {
+            contexts: Arc::clone(&contexts),
+        });
+        __private::retro_set_environment(Some(context_env));
+
+        *CONTEXT.lock().unwrap() = Some(SavestateContext::SameInstanceManaged.as_raw());
+        let mut state = vec![0u8; __private::retro_serialize_size()];
+        assert!(__private::retro_serialize(
+            state.as_mut_ptr().cast::<c_void>(),
+            state.len()
+        ));
+        *CONTEXT.lock().unwrap() = None;
+        assert!(__private::retro_unserialize(
+            state.as_ptr().cast::<c_void>(),
+            state.len()
+        ));
+
+        assert_eq!(
+            *contexts.lock().unwrap(),
+            vec![
+                ("size", SavestateContext::SameInstanceManaged),
+                ("save", SavestateContext::SameInstanceManaged),
+                ("load", SavestateContext::Normal),
+            ]
+        );
+
+        clear_global_test_core();
+    }
+
+    #[test]
+    fn context_free_serialization_still_answers() {
+        struct ContextFreeCore;
+
+        impl Core for ContextFreeCore {
+            fn system_info(&self) -> SystemInfo {
+                SystemInfo::new("context-free-test-core", "0.0.0")
+            }
+
+            fn av_info(&self) -> SystemAvInfo {
+                SystemAvInfo::default()
+            }
+
+            fn run(&mut self, _runtime: &mut Runtime<'_>) {}
+
+            fn serialize_size(&self) -> usize {
+                2
+            }
+
+            fn serialize(&self, data: &mut [u8]) -> bool {
+                data.copy_from_slice(&[1, 2]);
+                true
+            }
+
+            fn unserialize(&mut self, data: &[u8]) -> bool {
+                data == [1, 2]
+            }
+        }
+
+        let _guard = serial_test_guard();
+        install_global_test_core(ContextFreeCore);
+
+        let mut state = vec![0u8; __private::retro_serialize_size()];
+        assert!(__private::retro_serialize(
+            state.as_mut_ptr().cast::<c_void>(),
+            state.len()
+        ));
+        assert_eq!(state, [1, 2]);
+        assert!(__private::retro_unserialize(
+            state.as_ptr().cast::<c_void>(),
+            state.len()
+        ));
+
+        clear_global_test_core();
     }
 
     #[test]
@@ -8340,6 +10169,7 @@ mod tests {
             .expect("camera callback should be captured");
         let pixels = [0xff00_0001, 0xff00_0002, 0xff00_0003, 0xff00_0004];
         let affine = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.25, 0.5, 1.0];
+        let (luma, cb, cr) = ([1u8, 2, 3, 4], [5u8], [6u8]);
         unsafe {
             callback
                 .initialized
@@ -8356,6 +10186,19 @@ mod tests {
                 .frame_opengl_texture
                 .expect("texture frame callback should be set")(
                 7, 0x0de1, affine.as_ptr()
+            );
+            callback
+                .frame_planar
+                .expect("planar frame callback should be set")(
+                &raw::retro_camera_planar_frame {
+                    planes: [luma.as_ptr(), cb.as_ptr(), cr.as_ptr()],
+                    strides: [2, 1, 1],
+                    chroma_step: 1,
+                    width: 2,
+                    height: 2,
+                    rotation: 0,
+                    flags: 0,
+                },
             );
             callback
                 .deinitialized
@@ -8388,6 +10231,12 @@ mod tests {
                     texture_id: 7,
                     texture_target: 0x0de1,
                     affine,
+                },
+                CameraEvent::Planar {
+                    width: 2,
+                    luma: luma.to_vec(),
+                    cb: cb.to_vec(),
+                    cr: cr.to_vec(),
                 },
                 CameraEvent::Deinitialized,
             ]
@@ -9141,6 +10990,12 @@ mod tests {
         assert!(runtime.pointer_pressed(0, 1));
         assert_eq!(runtime.pointer_count(0), 2);
         assert!(runtime.pointer_is_offscreen(0, 1));
+        let second_finger = TouchpadIndex::new(1, 1).expect("finger 1 should fit");
+        assert_eq!(runtime.touchpad_axis(0, second_finger, PointerAxis::X), 512);
+        assert!(runtime.touchpad_pressed(0, second_finger));
+        assert!(!runtime.touchpad_pressed(0, 1));
+        assert_eq!(runtime.touchpad_count(0, 1), 2);
+        assert_eq!(runtime.touchpad_count(0, u32::MAX), 0);
         assert_eq!(runtime.lightgun_axis(0, LightgunAxis::ScreenX), 99);
         assert!(runtime.lightgun_button_pressed(0, LightgunButton::Trigger));
         assert!(runtime.lightgun_is_offscreen(0));
@@ -9167,6 +11022,14 @@ mod tests {
             index: 0,
             id: RETRO_DEVICE_ID_LIGHTGUN_TRIGGER,
         }));
+        // The overflowing touchpad_count never reaches the frontend.
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|query| query.device == RETRO_DEVICE_TOUCHPAD)
+                .count(),
+            4
+        );
     }
 
     #[test]

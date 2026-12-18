@@ -61,6 +61,8 @@ pub enum HwRenderInterfaceType {
     D3d11,
     D3d12,
     GskitPs2,
+    Rsx,
+    Deko3d,
     Unknown(i32),
 }
 
@@ -75,6 +77,8 @@ impl HwRenderInterfaceType {
             value if value == raw::retro_hw_render_interface_type::GskitPs2 as i32 => {
                 Self::GskitPs2
             }
+            value if value == raw::retro_hw_render_interface_type::Rsx as i32 => Self::Rsx,
+            value if value == raw::retro_hw_render_interface_type::Deko3d as i32 => Self::Deko3d,
             value => Self::Unknown(value),
         }
     }
@@ -88,6 +92,8 @@ impl HwRenderInterfaceType {
             Self::D3d11 => raw::retro_hw_render_interface_type::D3d11 as i32,
             Self::D3d12 => raw::retro_hw_render_interface_type::D3d12 as i32,
             Self::GskitPs2 => raw::retro_hw_render_interface_type::GskitPs2 as i32,
+            Self::Rsx => raw::retro_hw_render_interface_type::Rsx as i32,
+            Self::Deko3d => raw::retro_hw_render_interface_type::Deko3d as i32,
             Self::Unknown(value) => value,
         }
     }
@@ -119,6 +125,8 @@ impl<'a> HwRenderInterface<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HwRenderContextNegotiationInterfaceType {
     Vulkan,
+    D3d12,
+    D3d11,
     Unknown(i32),
 }
 
@@ -132,6 +140,18 @@ impl HwRenderContextNegotiationInterfaceType {
             {
                 Self::Vulkan
             }
+            value
+                if value
+                    == raw::retro_hw_render_context_negotiation_interface_type::D3d12 as i32 =>
+            {
+                Self::D3d12
+            }
+            value
+                if value
+                    == raw::retro_hw_render_context_negotiation_interface_type::D3d11 as i32 =>
+            {
+                Self::D3d11
+            }
             value => Self::Unknown(value),
         }
     }
@@ -139,6 +159,8 @@ impl HwRenderContextNegotiationInterfaceType {
     pub(crate) fn as_raw(self) -> i32 {
         match self {
             Self::Vulkan => raw::retro_hw_render_context_negotiation_interface_type::Vulkan as i32,
+            Self::D3d12 => raw::retro_hw_render_context_negotiation_interface_type::D3d12 as i32,
+            Self::D3d11 => raw::retro_hw_render_context_negotiation_interface_type::D3d11 as i32,
             Self::Unknown(value) => value,
         }
     }
@@ -242,6 +264,29 @@ mod tests {
             HwRenderInterfaceType::D3d11
         );
         assert_eq!(HwRenderInterfaceType::Unknown(99).as_raw(), 99);
+        for interface_type in [HwRenderInterfaceType::Rsx, HwRenderInterfaceType::Deko3d] {
+            assert_eq!(
+                HwRenderInterfaceType::from_raw(interface_type.as_raw()),
+                interface_type
+            );
+        }
+        assert_eq!(HwRenderInterfaceType::Deko3d.as_raw(), 7);
+    }
+
+    #[test]
+    fn hw_render_context_negotiation_interface_types_round_trip() {
+        for interface_type in [
+            HwRenderContextNegotiationInterfaceType::Vulkan,
+            HwRenderContextNegotiationInterfaceType::D3d12,
+            HwRenderContextNegotiationInterfaceType::D3d11,
+            HwRenderContextNegotiationInterfaceType::Unknown(99),
+        ] {
+            assert_eq!(
+                HwRenderContextNegotiationInterfaceType::from_raw(interface_type.as_raw()),
+                interface_type
+            );
+        }
+        assert_eq!(HwRenderContextNegotiationInterfaceType::D3d11.as_raw(), 2);
     }
 
     #[test]

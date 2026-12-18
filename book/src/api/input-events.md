@@ -42,11 +42,12 @@ if buttons.contains(JoypadButton::Left) {
 Use `Environment::input_device_capabilities` during environment negotiation when
 the core wants to tailor setup to devices the frontend reports. Keep the normal
 runtime path typed and simple: poll once, then read joypad, analog, mouse,
-pointer, or lightgun state.
+pointer, touchpad, or lightgun state.
 
 Mouse axes are relative deltas. Pointer and modern lightgun axes are absolute
-screen-space values. Analog, pointer, and lightgun helpers return libretro-space
-raw values, so normalize them only when the core owns the policy.
+screen-space values; touchpad axes span the touchpad's surface. Analog, pointer,
+touchpad, and lightgun helpers return libretro-space raw values, so normalize
+them only when the core owns the policy.
 
 Use `Environment::set_input_descriptors` to label controls and
 `Environment::set_controller_info` to advertise selectable controller types.
@@ -134,12 +135,14 @@ Register event callbacks from `Core::configure_events`. Every callback receives
 | Audio callback active state changed | `add_audio_callback_state_changed_listener(Self::audio_callback_state_changed)` | `remove_audio_callback_state_changed_listener(Self::audio_callback_state_changed)` | `fn audio_callback_state_changed(&mut self, state: AudioCallbackState)` |
 | Audio buffer status changed | `add_audio_buffer_status_listener(Self::audio_buffer_status)` | `remove_audio_buffer_status_listener(Self::audio_buffer_status)` | `fn audio_buffer_status(&mut self, status: AudioBufferStatus)` |
 | Frame time reported | `set_frame_time_callback(reference, Self::frame_time)` | `clear_frame_time_callback()` | `fn frame_time(&mut self, elapsed: FrameTime)` |
+| Managed savestate released | `set_savestate_release_callback(Self::savestate_released)` | `clear_savestate_release_callback()` | `fn savestate_released(&mut self, state: &[u8])` |
 | Location initialized | `add_location_initialized_listener(Self::location_initialized)` | `remove_location_initialized_listener(Self::location_initialized)` | `fn location_initialized(&mut self)` |
 | Location deinitialized | `add_location_deinitialized_listener(Self::location_deinitialized)` | `remove_location_deinitialized_listener(Self::location_deinitialized)` | `fn location_deinitialized(&mut self)` |
 | Camera initialized | `add_camera_initialized_listener(Self::camera_initialized)` | `remove_camera_initialized_listener(Self::camera_initialized)` | `fn camera_initialized(&mut self)` |
 | Camera deinitialized | `add_camera_deinitialized_listener(Self::camera_deinitialized)` | `remove_camera_deinitialized_listener(Self::camera_deinitialized)` | `fn camera_deinitialized(&mut self)` |
 | Camera raw frame | `add_camera_raw_frame_listener(Self::camera_raw_frame)` | `remove_camera_raw_frame_listener(Self::camera_raw_frame)` | `fn camera_raw_frame(&mut self, frame: CameraRawFrame<'_>)` |
 | Camera texture frame | `add_camera_texture_frame_listener(Self::camera_texture_frame)` | `remove_camera_texture_frame_listener(Self::camera_texture_frame)` | `fn camera_texture_frame(&mut self, frame: CameraTextureFrame)` |
+| Camera planar frame | `add_camera_planar_frame_listener(Self::camera_planar_frame)` | `remove_camera_planar_frame_listener(Self::camera_planar_frame)` | `fn camera_planar_frame(&mut self, frame: CameraPlanarFrame<'_>)` |
 
 Payload types keep libretro units but hide raw callback table details:
 
@@ -156,9 +159,11 @@ Payload types keep libretro units but hide raw callback table details:
 - Location lifecycle callbacks have no extra payload. They tell the core when
   the frontend-owned location interface has initialized or deinitialized.
 - Camera lifecycle callbacks have no extra payload. Camera frame callbacks carry
-  either `CameraRawFrame<'_>` with `pixels`, `width`, `height`, and
-  `pitch_bytes`, or `CameraTextureFrame` with `texture_id`, `texture_target`,
-  and a 3x3 `affine` transform.
+  `CameraRawFrame<'_>` with `pixels`, `width`, `height`, and `pitch_bytes`;
+  `CameraTextureFrame` with `texture_id`, `texture_target`, and a 3x3 `affine`
+  transform; or `CameraPlanarFrame<'_>` with `y`, `cb`, and `cr` planes, a
+  `chroma_step` of 1 (I420) or 2 (NV12/NV21), `rotation`, and range and matrix
+  `flags`.
 
 Tutorial: [Input](../input.md).
 

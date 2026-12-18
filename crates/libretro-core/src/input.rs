@@ -1,6 +1,6 @@
 //! Typed input devices, descriptors, polling IDs, and input-side services.
 //!
-//! Joypad, analog, mouse, pointer, and lightgun input are polled through
+//! Joypad, analog, mouse, pointer, touchpad, and lightgun input are polled through
 //! `Runtime`; keyboard input is delivered as `KeyboardEvent` when registered
 //! through `CoreEventConfig`.
 
@@ -30,7 +30,7 @@ use crate::raw::{
     RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_INDEX_ANALOG_LEFT,
     RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_KEYBOARD,
     RETRO_DEVICE_LIGHTGUN, RETRO_DEVICE_MASK, RETRO_DEVICE_MOUSE, RETRO_DEVICE_NONE,
-    RETRO_DEVICE_POINTER, RETRO_DEVICE_TYPE_SHIFT,
+    RETRO_DEVICE_POINTER, RETRO_DEVICE_TOUCHPAD, RETRO_DEVICE_TYPE_SHIFT,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -182,6 +182,7 @@ pub enum InputDeviceCapability {
     Lightgun = 1u64 << RETRO_DEVICE_LIGHTGUN,
     Analog = 1u64 << RETRO_DEVICE_ANALOG,
     Pointer = 1u64 << RETRO_DEVICE_POINTER,
+    Touchpad = 1u64 << RETRO_DEVICE_TOUCHPAD,
 }
 
 pub type InputDeviceCapabilities = BitFlags<InputDeviceCapability>;
@@ -195,6 +196,7 @@ impl InputDeviceCapability {
             Self::Lightgun => ControllerDevice::Lightgun,
             Self::Analog => ControllerDevice::Analog,
             Self::Pointer => ControllerDevice::Pointer,
+            Self::Touchpad => ControllerDevice::Touchpad,
         }
     }
 }
@@ -818,6 +820,12 @@ impl From<PointerIndex> for InputDescriptorIndex {
     }
 }
 
+impl From<TouchpadIndex> for InputDescriptorIndex {
+    fn from(index: TouchpadIndex) -> Self {
+        Self::new(index.as_raw())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InputDescriptorId(u32);
 
@@ -957,6 +965,15 @@ impl InputDescriptor {
         Self::new(port, ControllerDevice::Pointer, index, id, description)
     }
 
+    pub fn touchpad(
+        port: impl Into<InputPort>,
+        index: impl Into<InputDescriptorIndex>,
+        id: impl Into<InputDescriptorId>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self::new(port, ControllerDevice::Touchpad, index, id, description)
+    }
+
     pub fn lightgun(
         port: impl Into<InputPort>,
         id: impl Into<InputDescriptorId>,
@@ -1019,6 +1036,49 @@ impl From<u32> for PointerIndex {
     }
 }
 
+/// A finger on one of a port's touchpads, encoded as the touchpad times 16 plus
+/// the finger. Fingers count those on the surface: 0 is the first one down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TouchpadIndex(u32);
+
+impl TouchpadIndex {
+    pub const FINGERS_PER_TOUCHPAD: u32 = 16;
+
+    /// Returns `None` when `finger` is 16 or more, or the index overflows.
+    pub const fn new(touchpad: u32, finger: u32) -> Option<Self> {
+        if finger >= Self::FINGERS_PER_TOUCHPAD {
+            return None;
+        }
+        match touchpad.checked_mul(Self::FINGERS_PER_TOUCHPAD) {
+            Some(first) => Some(Self(first + finger)),
+            None => None,
+        }
+    }
+
+    pub const fn from_raw(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub const fn touchpad(self) -> u32 {
+        self.0 / Self::FINGERS_PER_TOUCHPAD
+    }
+
+    pub const fn finger(self) -> u32 {
+        self.0 % Self::FINGERS_PER_TOUCHPAD
+    }
+
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Reads `index` as a raw index, so on a port's first touchpad it is the finger.
+impl From<u32> for TouchpadIndex {
+    fn from(index: u32) -> Self {
+        Self::from_raw(index)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControllerDevice {
     None,
@@ -1028,6 +1088,8 @@ pub enum ControllerDevice {
     Lightgun,
     Analog,
     Pointer,
+    /// A controller's touchpad, such as a DualShock 4's; not the screen.
+    Touchpad,
     Subclass(ControllerDeviceSubclass),
     Unknown(u32),
 }
@@ -1056,6 +1118,7 @@ impl ControllerDevice {
             RETRO_DEVICE_LIGHTGUN => Some(Self::Lightgun),
             RETRO_DEVICE_ANALOG => Some(Self::Analog),
             RETRO_DEVICE_POINTER => Some(Self::Pointer),
+            RETRO_DEVICE_TOUCHPAD => Some(Self::Touchpad),
             _ => None,
         }
     }
@@ -1069,6 +1132,7 @@ impl ControllerDevice {
             Self::Lightgun => RETRO_DEVICE_LIGHTGUN,
             Self::Analog => RETRO_DEVICE_ANALOG,
             Self::Pointer => RETRO_DEVICE_POINTER,
+            Self::Touchpad => RETRO_DEVICE_TOUCHPAD,
             Self::Subclass(device) => device.as_raw(),
             Self::Unknown(device) => device,
         }
@@ -1395,11 +1459,28 @@ mod tests {
             ControllerDevice::Lightgun,
             ControllerDevice::Analog,
             ControllerDevice::Pointer,
+            ControllerDevice::Touchpad,
         ];
 
         for device in devices {
             assert_eq!(ControllerDevice::from_raw(device.as_raw()), device);
         }
+    }
+
+    #[test]
+    fn touchpad_indices_put_sixteen_fingers_on_each_touchpad() {
+        let second = TouchpadIndex::new(1, 2).expect("finger 2 should fit");
+
+        assert_eq!(second.as_raw(), 18);
+        assert_eq!((second.touchpad(), second.finger()), (1, 2));
+        assert_eq!(TouchpadIndex::from(3), TouchpadIndex::new(0, 3).unwrap());
+        assert_eq!(TouchpadIndex::new(0, 16), None);
+        assert_eq!(
+            TouchpadIndex::new(u32::MAX / 16, 15).unwrap().as_raw(),
+            u32::MAX
+        );
+        assert_eq!(TouchpadIndex::new(u32::MAX / 16 + 1, 0), None);
+        assert_eq!(InputDescriptorIndex::from(second).as_raw(), 18);
     }
 
     #[test]
@@ -1499,6 +1580,14 @@ mod tests {
         assert_eq!(
             InputDeviceCapability::Pointer.device(),
             ControllerDevice::Pointer
+        );
+        assert_eq!(
+            InputDeviceCapability::Touchpad.device(),
+            ControllerDevice::Touchpad
+        );
+        assert_eq!(
+            InputDeviceCapabilities::from(InputDeviceCapability::Touchpad).bits(),
+            1 << RETRO_DEVICE_TOUCHPAD
         );
     }
 

@@ -215,11 +215,60 @@ let ok = vfs.remove_file("/scratch.bin");
 ```
 
 `VfsMetadata::flags` is a `VfsStatFlags` bitmask (`Valid`, `Directory`,
-`CharacterSpecial`); `size` is the file size when known.
+`CharacterSpecial`, and `Readonly` from VFS v5); `size` is the file size
+when known.
 
-`VfsFile` and `VfsDirectory` are `!Send` and `!Sync` — they hold raw
-pointers into the frontend callback table and must stay on the thread
-that called `run`.
+`VfsFile`, `VfsDirectory`, and `VfsCopy` are `!Send` and `!Sync` — they
+hold raw pointers into the frontend callback table and must stay on the
+thread that called `run`.
+
+### Newer VFS versions
+
+`vfs_interface` returns the frontend's own version, which may be newer
+than the one requested. Each call below needs the version shown; on an
+older frontend it returns `None`, `false`, or an unknown result, so check
+`version()` first when the core has a fallback.
+
+| Version | Calls |
+| --- | --- |
+| v4 | `VfsInterface::stat_64` (64-bit sizes) |
+| v5 | `set_readonly`, `modified_time`, `set_modified_time`, `begin_copy`, `VfsDirectory::entry_metadata` |
+| v6 | `VfsFile::read_at`, `write_at`, `append` (positional I/O that leaves the position alone) |
+| v7 | `VfsFile::view`, `map`, `identity`, `volume`, `verity_digest`, `enable_verity`; `VfsInterface::stat_identity`, `stat_volume` |
+
+A copy runs in steps the core drives, so a frame loop can bound the time
+each step takes:
+
+```rust,ignore
+let flags = VfsCopyFlags::from(VfsCopyFlag::Overwrite);
+if let Some(mut copy) = vfs.begin_copy("/saves/a.srm", "/backup/a.srm", flags) {
+    // Up to 4 MiB per frame; 0 picks the frontend's default.
+    while copy.step(4 << 20).status == VfsCopyStatus::Running {}
+    let completed = copy.close(); // Dropping a running copy cancels it.
+}
+```
+
+`view` and `map` lend bytes without copying. `view` borrows the file
+mutably, because the bytes stay valid only until the next call on it;
+`map` borrows it shared until it closes. Map only files nothing else
+changes, such as content opened read-only.
+
+Path queries return `VfsLookup`, which tells a missing path
+(`Missing`) from one the frontend cannot inspect (`Unknown`):
+
+```rust,ignore
+match vfs.stat_identity("/content/game.iso") {
+    VfsLookup::Found(identity) => self.content_id = Some(identity),
+    VfsLookup::Missing => self.content_id = None,
+    VfsLookup::Unknown => {}
+}
+```
+
+Two `VfsFileIdentity` values name one file when `same_file` holds; also
+compare `size`, `modified`, and `changed` to tell whether it changed.
+
+`Environment::vfs_authorized_locations` lists paths the frontend lets the
+core reach, such as Android `saf://` trees, as owned strings.
 
 ## Reference
 
